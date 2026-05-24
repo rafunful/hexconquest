@@ -1,0 +1,294 @@
+using UnityEngine;
+using System;
+using System.Collections;
+using System.Collections.Generic;
+
+/// <summary>
+/// Manages two independent armies on the map.
+/// Army 0 = blue soldiers, Army 1 = orange soldiers.
+/// All methods that touch a specific army take an armyIndex parameter.
+/// </summary>
+public class CharacterMover : MonoBehaviour
+{
+    [SerializeField] private float _secsPerHex = 0.30f;
+
+    private const int ARMY_COUNT = 2;
+
+    private GameObject[]              _armyRoots       = new GameObject[ARMY_COUNT];
+    private GameObject[]              _aboveTextRoots  = new GameObject[ARMY_COUNT];
+    private TextMesh[]                _aboveTextMeshes = new TextMesh[ARMY_COUNT];
+    private GameObject[]              _carriedIconGOs  = new GameObject[ARMY_COUNT];
+    private GameObject[]              _selDiscs        = new GameObject[ARMY_COUNT];
+    private DirectionalSpriteAnimator[] _animators     = new DirectionalSpriteAnimator[ARMY_COUNT];
+
+    // Character sprites per army (must exist under Resources/Sprites/)
+    private static readonly string[] ArmyCharacters = { "Hero", "Skeleton" };
+
+    // Tint colours kept for selection disc only
+    private static readonly Color[] ArmyColors =
+    {
+        new Color(0.20f, 0.60f, 0.95f),
+        new Color(0.95f, 0.55f, 0.15f),
+    };
+
+    // ── Public API ────────────────────────────────────────────────────────────
+
+    public void SpawnAt(int armyIdx, HexTile tile)
+    {
+        if (_armyRoots[armyIdx] != null) Destroy(_armyRoots[armyIdx]);
+
+        var root = new GameObject($"Army{armyIdx}");
+        root.transform.position = TileTop(tile);
+        _armyRoots[armyIdx] = root;
+
+        Color c = ArmyColors[armyIdx];
+
+        // Sprite billboard — single directional animated character
+        var spriteGO = new GameObject("Sprite");
+        spriteGO.transform.SetParent(root.transform, false);
+        spriteGO.transform.localPosition = new Vector3(0f, 0f, 0f);
+        var anim = spriteGO.AddComponent<DirectionalSpriteAnimator>();
+        anim.CharacterName = ArmyCharacters[armyIdx];
+        _animators[armyIdx] = anim;
+
+        // Invisible SphereCollider + ArmyClickHandler so clicking the army selects it
+        var clickGO = new GameObject("ArmyClickZone");
+        clickGO.transform.SetParent(root.transform, false);
+        var sc = clickGO.AddComponent<SphereCollider>();
+        sc.center = new Vector3(0f, 0.35f, 0f);
+        sc.radius = 0.60f;
+        var handler = clickGO.AddComponent<ArmyClickHandler>();
+        handler.Init(armyIdx);
+
+        // Selection disc (flat cylinder under the army)
+        _selDiscs[armyIdx] = BuildSelectionDisc(root, c);
+        _selDiscs[armyIdx].SetActive(false);
+    }
+
+    public void MoveAlongPath(int armyIdx, List<HexTile> path, Action onComplete)
+    {
+        if (_armyRoots[armyIdx] == null) { onComplete?.Invoke(); return; }
+        StartCoroutine(MoveRoutine(armyIdx, path, onComplete));
+    }
+
+    // ── Per-army status text ──────────────────────────────────────────────────
+
+    public void ShowAboveText(int armyIdx, string text)
+    {
+        if (_aboveTextRoots[armyIdx] == null) CreateAboveText(armyIdx);
+        _aboveTextMeshes[armyIdx].text = text;
+        _aboveTextRoots[armyIdx].SetActive(true);
+        UpdateAboveTextPose(armyIdx);
+    }
+
+    public void HideAboveText(int armyIdx)
+    {
+        if (_aboveTextRoots[armyIdx] != null)
+            _aboveTextRoots[armyIdx].SetActive(false);
+    }
+
+    // ── Per-army carried resource icon ────────────────────────────────────────
+
+    public void ShowCarriedResource(int armyIdx, ResourceType type)
+    {
+        HideCarriedResource(armyIdx);
+        if (_armyRoots[armyIdx] == null) return;
+
+        var iconGO = new GameObject("CarriedIcon");
+        iconGO.transform.SetParent(_armyRoots[armyIdx].transform, false);
+        iconGO.transform.localPosition = new Vector3(0f, 1.10f, 0f);
+        _carriedIconGOs[armyIdx] = iconGO;
+
+        Color col;
+        PrimitiveType pt;
+        if (type == ResourceType.Wheat)      { col = new Color(1f, 0.85f, 0.10f); pt = PrimitiveType.Sphere; }
+        else if (type == ResourceType.Tree)  { col = new Color(0.12f, 0.52f, 0.12f); pt = PrimitiveType.Cylinder; }
+        else                                 { col = new Color(0.55f, 0.55f, 0.58f); pt = PrimitiveType.Sphere; }
+
+        var prim = GameObject.CreatePrimitive(pt);
+        prim.transform.SetParent(iconGO.transform, false);
+        prim.transform.localScale = Vector3.one * 0.22f;
+        Destroy(prim.GetComponent<Collider>());
+        prim.GetComponent<Renderer>().sharedMaterial = MakeMat(col);
+    }
+
+    public void HideCarriedResource(int armyIdx)
+    {
+        if (_carriedIconGOs[armyIdx] != null)
+        {
+            Destroy(_carriedIconGOs[armyIdx]);
+            _carriedIconGOs[armyIdx] = null;
+        }
+    }
+
+    // ── Per-army floating reward text ─────────────────────────────────────────
+
+    public void ShowFloatingReward(int armyIdx, string text)
+    {
+        if (_armyRoots[armyIdx] == null) return;
+        StartCoroutine(FloatTextRoutine(text,
+            _armyRoots[armyIdx].transform.position + Vector3.up * 1.8f));
+    }
+
+    // ── Selection disc ────────────────────────────────────────────────────────
+
+    public void SetArmySelected(int armyIdx, bool selected)
+    {
+        if (_selDiscs[armyIdx] != null)
+            _selDiscs[armyIdx].SetActive(selected);
+    }
+
+    // ── Despawn ───────────────────────────────────────────────────────────────
+
+    /// <summary>Removes the army sprite from the map (used when army is eliminated).</summary>
+    public void DespawnArmy(int armyIdx)
+    {
+        if (_armyRoots[armyIdx] != null)
+        {
+            Destroy(_armyRoots[armyIdx]);
+            _armyRoots[armyIdx] = null;
+        }
+        if (_aboveTextRoots[armyIdx] != null)
+        {
+            Destroy(_aboveTextRoots[armyIdx]);
+            _aboveTextRoots[armyIdx] = null;
+            _aboveTextMeshes[armyIdx] = null;
+        }
+        // Clear child refs so null-check guards work correctly after Destroy
+        _selDiscs[armyIdx]  = null;
+        _animators[armyIdx] = null;
+    }
+
+    /// <summary>True if the army's root GameObject still exists on the map.</summary>
+    public bool IsArmyAlive(int armyIdx) => _armyRoots[armyIdx] != null;
+
+    // ── Attack animation ──────────────────────────────────────────────────────
+
+    public void PlayAttackAnim(int armyIdx)
+        => _animators[armyIdx]?.SetState(DirectionalSpriteAnimator.State.Attack);
+
+    public void StopAttackAnim(int armyIdx)
+        => _animators[armyIdx]?.SetState(DirectionalSpriteAnimator.State.Idle);
+
+    // ── Unity lifecycle ───────────────────────────────────────────────────────
+
+    void Update()
+    {
+        for (int i = 0; i < ARMY_COUNT; i++)
+            if (_aboveTextRoots[i] != null && _aboveTextRoots[i].activeSelf)
+                UpdateAboveTextPose(i);
+    }
+
+    // ── Private helpers ───────────────────────────────────────────────────────
+
+    static Vector3 TileTop(HexTile tile) =>
+        tile.transform.position + new Vector3(0f, 0.55f, 0f);
+
+    IEnumerator MoveRoutine(int armyIdx, List<HexTile> path, Action onComplete)
+    {
+        var root = _armyRoots[armyIdx];
+        var anim = _animators[armyIdx];
+        anim?.SetState(DirectionalSpriteAnimator.State.Walk);
+
+        foreach (var tile in path)
+        {
+            if (root == null) break;
+            Vector3 from = root.transform.position;
+            Vector3 to   = TileTop(tile);
+            float   t    = 0f;
+            anim?.SetWorldMovement(to - from);
+
+            while (t < 1f)
+            {
+                t += Time.deltaTime / _secsPerHex;
+                float s = Mathf.Clamp01(t);
+                s = s * s * (3f - 2f * s); // smoothstep
+                if (root != null) root.transform.position = Vector3.Lerp(from, to, s);
+                yield return null;
+            }
+            if (root != null) root.transform.position = to;
+        }
+
+        anim?.SetState(DirectionalSpriteAnimator.State.Idle);
+        onComplete?.Invoke();
+    }
+
+    IEnumerator FloatTextRoutine(string text, Vector3 startPos)
+    {
+        var go = new GameObject("FloatText");
+        go.transform.position = startPos;
+
+        var tm = go.AddComponent<TextMesh>();
+        tm.text          = text;
+        tm.characterSize = 0.09f;
+        tm.fontSize      = 40;
+        tm.anchor        = TextAnchor.MiddleCenter;
+        tm.color         = new Color(1f, 0.95f, 0.30f);
+        tm.fontStyle     = FontStyle.Bold;
+
+        FaceCam(go);
+
+        float dur = 2f, elapsed = 0f;
+        while (elapsed < dur)
+        {
+            elapsed += Time.deltaTime;
+            float t = elapsed / dur;
+            go.transform.position = startPos + Vector3.up * (t * 1.8f);
+            var c = tm.color;
+            tm.color = new Color(c.r, c.g, c.b, 1f - t);
+            FaceCam(go);
+            yield return null;
+        }
+        Destroy(go);
+    }
+
+    void CreateAboveText(int armyIdx)
+    {
+        var root = new GameObject($"AboveText{armyIdx}");
+        var tm   = root.AddComponent<TextMesh>();
+        tm.characterSize = 0.07f;
+        tm.fontSize      = 40;
+        tm.anchor        = TextAnchor.MiddleCenter;
+        tm.color         = Color.white;
+        tm.fontStyle     = FontStyle.Bold;
+        _aboveTextRoots[armyIdx]  = root;
+        _aboveTextMeshes[armyIdx] = tm;
+    }
+
+    void UpdateAboveTextPose(int armyIdx)
+    {
+        var root = _armyRoots[armyIdx];
+        var textRoot = _aboveTextRoots[armyIdx];
+        if (root == null || textRoot == null) return;
+        textRoot.transform.position = root.transform.position + Vector3.up * 1.35f;
+        FaceCam(textRoot);
+    }
+
+    static void FaceCam(GameObject go)
+    {
+        if (Camera.main == null) return;
+        go.transform.rotation = Quaternion.LookRotation(
+            Camera.main.transform.forward,
+            Camera.main.transform.up);
+    }
+
+    GameObject BuildSelectionDisc(GameObject parent, Color c)
+    {
+        var disc = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+        disc.name = "SelDisc";
+        disc.transform.SetParent(parent.transform, false);
+        disc.transform.localPosition = new Vector3(0f, 0.01f, 0f);
+        disc.transform.localScale    = new Vector3(0.85f, 0.015f, 0.85f);
+        Destroy(disc.GetComponent<Collider>());
+        disc.GetComponent<Renderer>().sharedMaterial =
+            MakeMat(new Color(c.r * 1.4f, c.g * 1.4f, c.b * 1.4f, 1f));
+        return disc;
+    }
+
+    static Material MakeMat(Color color)
+    {
+        var mat = new Material(Shader.Find("Unlit/Color") ?? Shader.Find("Standard"));
+        mat.color = color;
+        return mat;
+    }
+}
