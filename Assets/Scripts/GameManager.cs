@@ -668,6 +668,7 @@ public class GameManager : MonoBehaviour
         var s = new SmallHexStructure
         {
             Kind = kind, Level = 1, State = SlotState.UnderConstruction, TimeRemaining = d.BuildSeconds,
+            BuildDuration = d.BuildSeconds, IsUpgrading = false,   // R3
         };
         hex.SetSlot(slot, s);
         OnStructuresChanged?.Invoke(hex);
@@ -694,6 +695,8 @@ public class GameManager : MonoBehaviour
         SpendStructure(d);
         s.State         = SlotState.UnderConstruction;
         s.TimeRemaining = d.BuildSeconds;
+        s.BuildDuration = d.BuildSeconds;   // R3 — progress-bar denominator
+        s.IsUpgrading   = true;             // R3 — cancel reverts (does NOT clear) an upgrade
         OnStructuresChanged?.Invoke(hex);
         StartCoroutine(StructureConstructionCoroutine(hex, s, next));
     }
@@ -712,9 +715,42 @@ public class GameManager : MonoBehaviour
         if (s.State != SlotState.UnderConstruction || !hex.PlotsAvailable)
             yield break;   // cancelled (ownership lost / settlement founded mid-build)
         bool housingChanged = StructureCatalog.Get(s.Kind, targetLevel).HousingBonus > 0;
-        s.State = SlotState.Built;
-        s.Level = targetLevel;
+        s.State       = SlotState.Built;
+        s.Level       = targetLevel;
+        s.IsUpgrading = false;   // R3
         if (housingChanged) RecomputePopulation();   // Village housing raises PopCap immediately
+        OnStructuresChanged?.Invoke(hex);
+    }
+
+    /// <summary>R3 — cancel an in-flight build/upgrade (only while UnderConstruction). 50% refund
+    /// (rounded down) of the level currently being built. An initial build CLEARS the plot; an
+    /// upgrade REVERTS to the previously-built level (does not destroy the structure).</summary>
+    public void CancelStructure(HexTile hex, int slot)
+    {
+        if (hex == null || slot < 0 || slot >= HexTile.SLOT_COUNT) return;
+        var s = hex.GetSlot(slot);
+        if (s == null || s.State != SlotState.UnderConstruction) return;
+
+        // Refund 50% of the cost that was paid for THIS in-flight step.
+        int refundLevel = s.IsUpgrading ? s.Level + 1 : s.Level;
+        var d = StructureCatalog.Get(s.Kind, refundLevel);
+        Food  += d.CostFood  / 2;
+        Wood  += d.CostWood  / 2;
+        Stone += d.CostStone / 2;
+        Gold  += d.CostGold  / 2;
+        Mana  += d.CostMana  / 2;
+
+        if (s.IsUpgrading)
+        {
+            s.State       = SlotState.Built;   // revert to the existing built level
+            s.IsUpgrading = false;
+        }
+        else
+        {
+            hex.SetSlot(slot, null);           // never built — clear the plot
+        }
+
+        OnResourcesChanged?.Invoke(Food, Wood, Stone, Gold, Mana);
         OnStructuresChanged?.Invoke(hex);
     }
 

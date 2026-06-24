@@ -4,37 +4,97 @@ using UnityEngine;
 using UnityEngine.UI;
 
 /// <summary>
-/// R3 — drill-in plot manager. Singleton MonoBehaviour (like TerritoryInspector) that, while active,
-/// zooms the main camera onto ONE owned non-settlement large hex, shows its 7 inner small-hex plots
-/// as faint separator hexes, and overlays a 2D screen-space panel of 7 plot buttons positioned each
-/// frame at Camera.main.WorldToScreenPoint(hex.SlotWorldPos(i)).
+/// R3 — drill-in "Develop" plot manager, rebuilt to the FIXED design
+/// (docs/hex-building-management-design.md §1.4-1.9 + docs/P_CORE_R3_DESIGN.md).
 ///
-/// Empty plot → a mini build-chooser (all StructureKind, off-biome/unaffordable shown disabled with a
-/// reason). Built plot → an info/upgrade panel. Exit via ESC, a persistent Back button, or a click
-/// outside the UI. Interaction is screen-space (NOT per-sub-hex 3D colliders) — see P_CORE_R3_DESIGN.
+/// On Enter the camera zooms onto ONE owned non-settlement large hex (CameraController.FocusHex),
+/// its 7 inner small-hex plots fade in as faint separators, and a right-side parchment
+/// MANAGEMENT MENU lists one BUILD ROW per StructureKind (icon + name + cost + build-time + green
+/// Build button — §1.4/§1.5). Clicking a row's Build enters PLACEMENT MODE (§1.7): the empty plots
+/// light up with a transparent BLUE pulsing marker (user override: blue, not the doc's green) and the
+/// player clicks one to place → GameManager.StartStructure → that plot goes UnderConstruction. Esc /
+/// the Cancel button / clicking off cancels placement with NO spend (spend happens only inside
+/// StartStructure, on placement).
+///
+/// Built / under-construction plots render the real in-world building MESH via BuildingArt.BuildMesh
+/// (§1.9). Clicking an under-construction plot opens a construction info popup with a progress bar +
+/// Cancel Build (§1.8 / GameManager.CancelStructure). Clicking a built plot opens a read-only info
+/// popup (name / icon / description, plus an in-place Upgrade where available).
+///
+/// REUSES: BuildingArt.GetIcon / BuildingArt.BuildMesh (icons + meshes — never recreated),
+/// StructureCatalog (data), GameManager.CanBuildStructure/StartStructure/CanUpgradeStructure/
+/// StartUpgradeStructure/CancelStructure, CameraController.FocusHex/RestoreView, HexTile slot API.
+///
+/// Interaction stays screen-space (7 plot click-targets positioned each frame at
+/// Camera.WorldToScreenPoint(hex.SlotWorldPos(i))) — NOT per-sub-hex 3D colliders — per the locked
+/// R3 decision; the in-world meshes/markers supply the visuals.
 /// </summary>
 public class HexManageController : MonoBehaviour
 {
     public static HexManageController Instance { get; private set; }
     public static bool IsManaging { get; private set; }
 
-    // ── Runtime ────────────────────────────────────────────────────────────────
-    private HexTile     _hex;
-    private Camera      _cam;
-    private CameraController _camCtrl;
-    private GameObject  _canvasGO;
-    private Font        _font;
-    private bool        _exiting;
+    enum Mode { Browsing, Placing }
 
+    // ── Runtime ────────────────────────────────────────────────────────────────
+    private HexTile         _hex;
+    private Camera          _cam;
+    private CameraController _camCtrl;
+    private GameObject      _canvasGO;
+    private Font            _font;
+    private bool            _exiting;
+    private Mode            _mode = Mode.Browsing;
+    private StructureKind   _placingKind = StructureKind.None;
+
+    // Screen-space plot click-targets + their countdown labels (positioned each frame).
     private readonly GameObject[] _plotBtns   = new GameObject[HexTile.SLOT_COUNT];
     private readonly Text[]       _plotLabels = new Text[HexTile.SLOT_COUNT];
+
+    // Faint sub-hex separators (fade in/out during the drill).
     private readonly List<GameObject> _separators = new List<GameObject>();
     private readonly List<Material>   _sepMats    = new List<Material>();
 
-    private GameObject _detailGO;     // build-chooser / upgrade sub-panel (rebuilt on demand)
-    private int        _detailSlot = -1;
+    // In-world building meshes (one per built / under-construction plot).
+    private readonly GameObject[] _meshes = new GameObject[HexTile.SLOT_COUNT];
+
+    // In-world BLUE pulsing placement markers (empty plots, only while placing).
+    private readonly GameObject[] _markers    = new GameObject[HexTile.SLOT_COUNT];
+    private readonly Material[]   _markerMats = new Material[HexTile.SLOT_COUNT];
+
+    // Right-side management menu + its rows (for affordability refresh).
+    private GameObject _menuPanel;
+    private readonly List<MenuRow> _rows = new List<MenuRow>();
+
+    // Placement hint bar (shown only while placing).
+    private GameObject _placingBar;
+
+    // Left-side info popup (construction / built read-only).
+    private GameObject _infoPopup;
+    private int        _infoSlot = -1;
+    private Image      _progressFill;
+    private Text       _progressTxt;
 
     const float SEP_ALPHA = 0.30f;
+
+    sealed class MenuRow
+    {
+        public StructureKind Kind;
+        public Button BuildBtn;
+        public Text   BuildLbl;
+        public Text   CostTxt;
+        public Image  Card;
+    }
+
+    // ── StructureKind → BuildingType art map (§ STEP 3 mapping) ───────────────────
+    static BuildingType ArtType(StructureKind k) => k switch
+    {
+        StructureKind.Farm       => BuildingType.Farm,
+        StructureKind.Lumberyard => BuildingType.Lumberyard,
+        StructureKind.Mine       => BuildingType.Mine,
+        StructureKind.MagicTower => BuildingType.MageTower,
+        StructureKind.Village    => BuildingType.Village,
+        _                        => BuildingType.None,
+    };
 
     // ── Entry / exit ─────────────────────────────────────────────────────────────
 
@@ -45,12 +105,12 @@ public class HexManageController : MonoBehaviour
         Instance = this;
         _hex     = hex;
         _exiting = false;
+        _mode    = Mode.Browsing;
         IsManaging = true;
 
         _cam     = Camera.main ?? Object.FindFirstObjectByType<Camera>();
         _camCtrl = _cam != null ? _cam.GetComponent<CameraController>() : null;
-        if (_camCtrl != null) _camCtrl.InputLocked = true;
-        if (_camCtrl != null) _camCtrl.FocusHex(hex, 6f, 0.5f);
+        if (_camCtrl != null) { _camCtrl.InputLocked = true; _camCtrl.FocusHex(hex, 6f, 0.5f); }
 
         _font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf")
              ?? Resources.GetBuiltinResource<Font>("Arial.ttf");
@@ -58,6 +118,7 @@ public class HexManageController : MonoBehaviour
         SpawnSeparators();
         BuildCanvas();
         UpdatePlotVisuals();
+        RefreshMenu();
 
         var gm = GameManager.Instance;
         if (gm != null)
@@ -82,26 +143,24 @@ public class HexManageController : MonoBehaviour
             gm.OnResourcesChanged  -= OnResourcesChanged;
         }
 
-        if (_camCtrl != null)
-        {
-            _camCtrl.RestoreView(0.4f);
-            _camCtrl.InputLocked = false;
-        }
+        if (_camCtrl != null) { _camCtrl.RestoreView(0.4f); _camCtrl.InputLocked = false; }
 
+        ClearMarkers();
+        for (int i = 0; i < _meshes.Length; i++) if (_meshes[i] != null) { Destroy(_meshes[i]); _meshes[i] = null; }
         foreach (var s in _separators) if (s != null) Destroy(s);
         _separators.Clear();
         _sepMats.Clear();
         if (_canvasGO != null) { Destroy(_canvasGO); _canvasGO = null; }
-        _detailGO = null; _detailSlot = -1;
+        _rows.Clear();
+        _menuPanel = null; _placingBar = null; _infoPopup = null; _infoSlot = -1;
+        _progressFill = null; _progressTxt = null;
+        _mode = Mode.Browsing; _placingKind = StructureKind.None;
         _hex = null;
-        // Keep Instance + the GameObject alive for cheap reuse (ManagePlots re-enters); the
-        // singleton is reset only in OnDestroy. Avoids orphaning an empty GameObject per drill-in.
+        // Keep Instance + the GameObject alive for cheap reuse (ManagePlots re-enters).
     }
 
     void OnDestroy()
     {
-        // Defensive: if destroyed while still managing (e.g. scene unload), don't leave dangling
-        // delegates pointing at this dead MonoBehaviour on the (longer-lived) GameManager.
         var gm = GameManager.Instance;
         if (gm != null)
         {
@@ -112,7 +171,7 @@ public class HexManageController : MonoBehaviour
         IsManaging = false;
     }
 
-    // ── Per-frame: reposition the screen-space plot buttons + handle exit input ───
+    // ── Per-frame: reposition click-targets, pulse markers, handle exit/cancel ─────
 
     void LateUpdate()
     {
@@ -125,19 +184,25 @@ public class HexManageController : MonoBehaviour
             Vector3 sp = _cam.WorldToScreenPoint(_hex.SlotWorldPos(i, 0.1f));
             bool visible = sp.z > 0f;
             if (btn.activeSelf != visible) btn.SetActive(visible);
-            if (visible)
-                btn.GetComponent<RectTransform>().anchoredPosition = new Vector2(sp.x, sp.y);
+            if (visible) btn.GetComponent<RectTransform>().anchoredPosition = new Vector2(sp.x, sp.y);
         }
 
-        // live build-countdown labels
         UpdatePlotLabels();
+        PulseMarkers();
+        UpdateProgress();
 
-        if (Input.GetKeyDown(KeyCode.Escape)) { Exit(); return; }
+        if (Input.GetKeyDown(KeyCode.Escape))
+        {
+            if (_mode == Mode.Placing) ExitPlacement();
+            else Exit();
+            return;
+        }
 
-        // click outside any UI → close the sub-panel if open, else exit management
+        // Click on empty terrain (not over any UI/plot target) cancels placement / popup / management.
         if (Input.GetMouseButtonDown(0) && !PointerOverUI())
         {
-            if (_detailGO != null) CloseDetail();
+            if (_mode == Mode.Placing) ExitPlacement();
+            else if (_infoPopup != null) CloseInfo();
             else Exit();
         }
     }
@@ -152,12 +217,148 @@ public class HexManageController : MonoBehaviour
     {
         if (hex != _hex) return;
         UpdatePlotVisuals();
-        if (_detailGO != null && _detailSlot >= 0) OpenSlot(_detailSlot);   // rebuild open panel
+        RefreshMenu();
+        if (_infoPopup != null && _infoSlot >= 0) ShowInfo(_infoSlot);   // rebuild open popup
     }
 
-    void OnResourcesChanged(int f, int w, int s, int g, int m)
+    void OnResourcesChanged(int f, int w, int s, int g, int m) => RefreshMenu();
+
+    // ════════════════════════════════════════════════════════════════════════════
+    //  Build flow — placement mode (§1.7)
+    // ════════════════════════════════════════════════════════════════════════════
+
+    void EnterPlacement(StructureKind kind)
     {
-        if (_detailGO != null && _detailSlot >= 0) OpenSlot(_detailSlot);   // refresh affordability
+        if (_mode == Mode.Placing) return;
+        if (FirstFreePlot() < 0) return;                 // no empty plots → don't enter
+        var gm = GameManager.Instance;
+        if (gm == null || !StructureCatalog.BuildableOn(kind, _hex.Biome, _hex.IsMountain)) return;
+
+        _mode = Mode.Placing;
+        _placingKind = kind;
+        CloseInfo();
+        if (_menuPanel  != null) _menuPanel.SetActive(false);
+        if (_placingBar != null)
+        {
+            _placingBar.SetActive(true);
+            var lbl = _placingBar.transform.Find("Hint/Lbl")?.GetComponent<Text>();
+            if (lbl != null) lbl.text = $"Placing {StructureCatalog.DisplayName(kind)} — click a glowing plot   (Esc to cancel)";
+        }
+        SpawnPlacementMarkers();
+    }
+
+    void ConfirmPlacement(int slot)
+    {
+        var gm = GameManager.Instance;
+        if (gm == null || !gm.CanBuildStructure(_hex, slot, _placingKind)) return;
+        gm.StartStructure(_hex, slot, _placingKind);     // spend happens HERE, on placement only
+        ExitPlacement();                                 // OnStructuresChanged rebuilds visuals
+    }
+
+    void ExitPlacement()
+    {
+        _mode = Mode.Browsing;
+        _placingKind = StructureKind.None;
+        ClearMarkers();
+        if (_placingBar != null) _placingBar.SetActive(false);
+        if (_menuPanel  != null) _menuPanel.SetActive(true);
+        RefreshMenu();
+    }
+
+    void OnPlotClicked(int slot)
+    {
+        if (_mode == Mode.Placing)
+        {
+            if (_hex.GetSlot(slot) == null) ConfirmPlacement(slot);   // place on an empty plot
+            return;
+        }
+        var s = _hex.GetSlot(slot);
+        if (s == null) return;                       // empty plot in browse mode → nothing
+        ShowInfo(slot);                              // built (read-only) or under-construction (cancel)
+    }
+
+    int FirstFreePlot()
+    {
+        for (int i = 0; i < HexTile.SLOT_COUNT; i++) if (_hex.GetSlot(i) == null) return i;
+        return -1;
+    }
+
+    // ════════════════════════════════════════════════════════════════════════════
+    //  In-world visuals — meshes (§1.9) + placement markers (§1.6, BLUE)
+    // ════════════════════════════════════════════════════════════════════════════
+
+    void UpdatePlotVisuals()
+    {
+        float ms = _hex.SubHexRadius * 1.6f;   // fit the legacy ~0.7-WU district art inside one plot
+        for (int i = 0; i < HexTile.SLOT_COUNT; i++)
+        {
+            if (_meshes[i] != null) { Destroy(_meshes[i]); _meshes[i] = null; }
+            var s = _hex.GetSlot(i);
+            if (s == null) continue;
+
+            var go = new GameObject($"PlotMesh_{i}");
+            go.transform.SetParent(_hex.transform, false);
+            go.transform.localPosition = _hex.SlotLocalPos(i, 0.05f);
+            // Under-construction = reduced/scaffold look (squashed); built = full mesh.
+            float yScale = s.State == SlotState.Built ? 1f : 0.45f;
+            go.transform.localScale = new Vector3(ms, ms * yScale, ms);
+            BuildingArt.BuildMesh(ArtType(s.Kind), go);   // REUSE the fixed procedural meshes
+            _meshes[i] = go;
+        }
+        UpdatePlotLabels();
+    }
+
+    void UpdatePlotLabels()
+    {
+        for (int i = 0; i < HexTile.SLOT_COUNT; i++)
+        {
+            var lbl = _plotLabels[i];
+            if (lbl == null) continue;
+            var s = _hex.GetSlot(i);
+            if (s != null && s.State == SlotState.UnderConstruction)
+            {
+                lbl.text  = $"{Mathf.CeilToInt(Mathf.Max(0f, s.TimeRemaining))}s";
+                lbl.color = new Color(1f, 0.92f, 0.55f);
+            }
+            else lbl.text = "";
+        }
+    }
+
+    void SpawnPlacementMarkers()
+    {
+        Mesh disc = MakeHexMesh(_hex.SubHexRadius * 0.86f);
+        for (int i = 0; i < HexTile.SLOT_COUNT; i++)
+        {
+            if (_hex.GetSlot(i) != null) continue;     // only empty plots glow
+            var go = new GameObject($"PlaceMarker_{i}");
+            go.transform.SetParent(_hex.transform, false);
+            go.transform.localPosition = _hex.SlotLocalPos(i, 0.12f);
+            go.AddComponent<MeshFilter>().mesh = disc;
+            var mat = MakeTransparentMat(new Color(0.25f, 0.55f, 1f, 0.45f));   // user override: BLUE
+            go.AddComponent<MeshRenderer>().material = mat;
+            _markers[i]    = go;
+            _markerMats[i] = mat;
+        }
+    }
+
+    void PulseMarkers()
+    {
+        if (_mode != Mode.Placing) return;
+        float a = 0.30f + 0.30f * (0.5f + 0.5f * Mathf.Sin(Time.time * 4.5f));   // pulse 0.30..0.60
+        for (int i = 0; i < _markerMats.Length; i++)
+        {
+            if (_markerMats[i] == null) continue;
+            var c = _markerMats[i].color; c.a = a; _markerMats[i].color = c;
+        }
+    }
+
+    void ClearMarkers()
+    {
+        for (int i = 0; i < _markers.Length; i++)
+        {
+            if (_markers[i] != null) Destroy(_markers[i]);
+            _markers[i] = null; _markerMats[i] = null;
+        }
     }
 
     // ── Separators (faint sub-hex tiles under the plots) ─────────────────────────
@@ -171,9 +372,8 @@ public class HexManageController : MonoBehaviour
             go.transform.SetParent(_hex.transform, false);
             go.transform.localPosition = _hex.SlotLocalPos(i, 0.08f);
             go.AddComponent<MeshFilter>().mesh = mesh;
-            var mr  = go.AddComponent<MeshRenderer>();
             var mat = MakeTransparentMat(new Color(0.85f, 0.92f, 1f, 0f));
-            mr.material = mat;
+            go.AddComponent<MeshRenderer>().material = mat;
             _separators.Add(go);
             _sepMats.Add(mat);
         }
@@ -195,7 +395,9 @@ public class HexManageController : MonoBehaviour
         }
     }
 
-    // ── Canvas + persistent UI ───────────────────────────────────────────────────
+    // ════════════════════════════════════════════════════════════════════════════
+    //  Canvas + persistent UI
+    // ════════════════════════════════════════════════════════════════════════════
 
     void BuildCanvas()
     {
@@ -203,184 +405,271 @@ public class HexManageController : MonoBehaviour
         var canvas = _canvasGO.AddComponent<Canvas>();
         canvas.renderMode   = RenderMode.ScreenSpaceOverlay;
         canvas.sortingOrder = 250;
-        // Constant-pixel canvas (no scaler) so anchoredPosition == WorldToScreenPoint pixels.
         _canvasGO.AddComponent<GraphicRaycaster>();
+        // Constant-pixel canvas (no scaler) so plot anchoredPosition == WorldToScreenPoint pixels.
 
-        // Header
+        // Header banner
         var hdr = MkPanel(_canvasGO, "Header", new Vector2(0,1), new Vector2(1,1), new Vector2(0.5f,1f),
-                          new Vector2(0,-30f), new Vector2(0,60f), new Color(0,0,0,0.6f));
-        MkLabel(hdr, "DEVELOP PLOTS — click a plot to build", 22, FontStyle.Bold,
-                TextAnchor.MiddleCenter, new Color(0.85f,0.92f,1f));
+                          new Vector2(0,-28f), new Vector2(0,56f), new Color(0.16f,0.12f,0.07f,0.82f));
+        MkLabel(hdr, "DEVELOP DISTRICT — build structures on the 7 plots", 22, FontStyle.Bold,
+                TextAnchor.MiddleCenter, new Color(0.94f,0.88f,0.70f));
 
         // Persistent Back button (bottom-left)
         var back = MkButton(_canvasGO, "◀  BACK", 20,
             new Vector2(0,0), new Vector2(0,0), new Vector2(0,0),
-            new Vector2(24f,24f), new Vector2(170f,56f), new Color(0.22f,0.22f,0.30f));
+            new Vector2(24f,24f), new Vector2(170f,56f), new Color(0.30f,0.22f,0.14f));
         back.GetComponent<Button>().onClick.AddListener(Exit);
 
-        // 7 plot buttons (positioned each frame in LateUpdate)
+        // 7 transparent plot click-targets (repositioned each frame; in-world meshes/markers = visuals)
         for (int i = 0; i < HexTile.SLOT_COUNT; i++)
         {
             int slot = i;
-            var go = MkButton(_canvasGO, "+", 26,
+            var go = MkButton(_canvasGO, "", 22,
                 new Vector2(0,0), new Vector2(0,0), new Vector2(0.5f,0.5f),
-                Vector2.zero, new Vector2(72f,72f), new Color(0.16f,0.22f,0.30f,0.92f));
-            go.GetComponent<Button>().onClick.AddListener(() => OpenSlot(slot));
+                Vector2.zero, new Vector2(82f,82f), new Color(1f,1f,1f,0f));
+            go.GetComponent<Button>().onClick.AddListener(() => OnPlotClicked(slot));
             _plotBtns[i]   = go;
             _plotLabels[i] = go.transform.GetChild(0).GetComponent<Text>();
         }
+
+        BuildMenuPanel();
+        BuildPlacingBar();
     }
 
-    void UpdatePlotVisuals()
+    // ── Right-side parchment MANAGEMENT MENU (§1.4 / §1.5) ────────────────────────
+
+    void BuildMenuPanel()
     {
-        for (int i = 0; i < HexTile.SLOT_COUNT; i++)
-        {
-            var btn = _plotBtns[i];
-            if (btn == null) continue;
-            var img = btn.GetComponent<Image>();
-            var s   = _hex.GetSlot(i);
-            if (s == null)
-                img.color = new Color(0.16f,0.22f,0.30f,0.92f);          // empty plot
-            else if (s.State == SlotState.Built)
-                img.color = new Color(0.18f,0.34f,0.20f,0.95f);          // built (green)
-            else
-                img.color = new Color(0.40f,0.34f,0.16f,0.95f);          // under construction (amber)
-        }
-        UpdatePlotLabels();
-    }
-
-    void UpdatePlotLabels()
-    {
-        for (int i = 0; i < HexTile.SLOT_COUNT; i++)
-        {
-            var lbl = _plotLabels[i];
-            if (lbl == null) continue;
-            var s = _hex.GetSlot(i);
-            if (s == null)                          lbl.text = "+";
-            else if (s.State == SlotState.Built)    lbl.text = $"{StructureCatalog.DisplayName(s.Kind)}\nL{s.Level}";
-            else                                    lbl.text = $"{Mathf.CeilToInt(Mathf.Max(0f, s.TimeRemaining))}s";
-        }
-    }
-
-    // ── Plot detail panel (build chooser OR upgrade) ─────────────────────────────
-
-    void OpenSlot(int slot)
-    {
-        CloseDetail();
-        _detailSlot = slot;
-        var hex = _hex;
-        var existing = hex.GetSlot(slot);
-
-        // Panel anchored centre.
-        _detailGO = MkPanel(_canvasGO, "PlotDetail", new Vector2(0.5f,0.5f), new Vector2(0.5f,0.5f),
-            new Vector2(0.5f,0.5f), Vector2.zero, new Vector2(420f, 360f), new Color(0.06f,0.08f,0.12f,0.96f));
-        AddOutline(_detailGO, new Color(0.4f,0.5f,0.7f,0.7f));
-
-        // Close (×) top-right
-        var x = MkButton(_detailGO, "✕", 18,
-            new Vector2(1,1), new Vector2(1,1), new Vector2(1,1),
-            new Vector2(-8f,-8f), new Vector2(34f,34f), new Color(0.4f,0.2f,0.2f));
-        x.GetComponent<Button>().onClick.AddListener(CloseDetail);
-
-        if (existing == null) BuildChooser(slot);
-        else                  BuildUpgrade(slot, existing);
-    }
-
-    void BuildChooser(int slot)
-    {
-        MkLabel(MkRow(_detailGO, -14f, 30f), $"BUILD ON PLOT {slot + 1}", 18, FontStyle.Bold,
-                TextAnchor.MiddleLeft, new Color(0.85f,0.92f,1f));
-
-        var gm    = GameManager.Instance;
         var kinds = StructureCatalog.AllBuildableKinds;
-        float y   = -54f;
+        const float rowH = 70f, pad = 12f, head = 50f;
+        float h = head + pad + kinds.Count * (rowH + 8f) + pad;
+
+        _menuPanel = MkPanel(_canvasGO, "ManageMenu", new Vector2(1,0.5f), new Vector2(1,0.5f),
+            new Vector2(1,0.5f), new Vector2(-18f,0f), new Vector2(360f, h),
+            new Color(0.86f,0.78f,0.62f,0.97f));                       // parchment
+        AddOutline(_menuPanel, new Color(0.30f,0.20f,0.10f,0.85f));    // dark leather
+
+        MkLabel(MkRow(_menuPanel, -10f, head - 8f), "MANAGEMENT", 22, FontStyle.Bold,
+                TextAnchor.MiddleLeft, new Color(0.22f,0.15f,0.07f));
+
+        float y = -(head + pad);
         for (int k = 0; k < kinds.Count; k++)
         {
             var kind = kinds[k];
             var d    = StructureCatalog.Get(kind, 1);
-            bool biomeOk = StructureCatalog.BuildableOn(kind, _hex.Biome, _hex.IsMountain);
-            bool can     = gm != null && gm.CanBuildStructure(_hex, slot, kind);
 
-            var row = MkRow(_detailGO, y, 56f);
-            var name = MkLabel(row, $"{d.DisplayName} — {d.ShortTag}", 14, FontStyle.Bold,
-                               TextAnchor.UpperLeft, new Color(0.92f,0.90f,0.74f));
-            name.rectTransform.offsetMin = new Vector2(8f, 26f);
-            name.rectTransform.offsetMax = new Vector2(-110f, -2f);
+            // Row card
+            var card = MkPanel(_menuPanel, "Row", new Vector2(0,1), new Vector2(1,1), new Vector2(0.5f,1f),
+                new Vector2(0, y), new Vector2(-20f, rowH), new Color(0.92f,0.85f,0.70f,0.95f));
 
-            string sub = !biomeOk ? StructureCatalog.BiomeRequirement(kind)
-                       : !can     ? "Cost: " + CostStr(d) + "  (need resources)"
-                                  : "Cost: " + CostStr(d);
-            var subL = MkLabel(row, sub, 12, FontStyle.Normal, TextAnchor.LowerLeft,
-                               biomeOk ? (can ? new Color(0.78f,0.80f,0.70f) : new Color(0.95f,0.55f,0.45f))
-                                       : new Color(0.95f,0.45f,0.40f));
-            subL.rectTransform.offsetMin = new Vector2(8f, 2f);
-            subL.rectTransform.offsetMax = new Vector2(-110f, -26f);
+            // Icon (REUSE BuildingArt.GetIcon — swappable procedural building emblem)
+            var icon = new GameObject("Icon");
+            icon.transform.SetParent(card.transform, false);
+            var irt = icon.AddComponent<RectTransform>();
+            irt.anchorMin = new Vector2(0,0.5f); irt.anchorMax = new Vector2(0,0.5f); irt.pivot = new Vector2(0,0.5f);
+            irt.anchoredPosition = new Vector2(10f, 0f); irt.sizeDelta = new Vector2(48f,48f);
+            var iimg = icon.AddComponent<Image>();
+            iimg.sprite = BuildingArt.GetIcon(ArtType(kind));
+            iimg.preserveAspect = true;
 
-            var b = MkButton(row, "Build", 14,
+            // Name + short tag
+            var name = MkLabel(card, $"{d.DisplayName}", 17, FontStyle.Bold, TextAnchor.UpperLeft,
+                               new Color(0.20f,0.14f,0.07f));
+            name.rectTransform.offsetMin = new Vector2(66f, 34f);
+            name.rectTransform.offsetMax = new Vector2(-96f, -6f);
+            var tag = MkLabel(card, d.ShortTag, 12, FontStyle.Normal, TextAnchor.UpperLeft,
+                              new Color(0.34f,0.26f,0.16f));
+            tag.rectTransform.offsetMin = new Vector2(66f, 16f);
+            tag.rectTransform.offsetMax = new Vector2(-96f, -32f);
+
+            // Cost + build time
+            var cost = MkLabel(card, "", 12, FontStyle.Bold, TextAnchor.LowerLeft, new Color(0.30f,0.22f,0.12f));
+            cost.rectTransform.offsetMin = new Vector2(66f, 4f);
+            cost.rectTransform.offsetMax = new Vector2(-96f, -50f);
+
+            // Green Build button
+            var b = MkButton(card, "BUILD", 15,
                 new Vector2(1,0.5f), new Vector2(1,0.5f), new Vector2(1,0.5f),
-                new Vector2(-6f,0f), new Vector2(92f,46f),
-                can ? new Color(0.20f,0.40f,0.20f) : new Color(0.28f,0.28f,0.30f));
-            var btn = b.GetComponent<Button>();
-            btn.interactable = can;
-            int s_ = slot; var kk = kind;
-            btn.onClick.AddListener(() =>
-            {
-                GameManager.Instance.StartStructure(_hex, s_, kk);
-                CloseDetail();
-            });
+                new Vector2(-8f,0f), new Vector2(78f,50f), new Color(0.22f,0.46f,0.22f));
+            var bk = kind;
+            b.GetComponent<Button>().onClick.AddListener(() => EnterPlacement(bk));
 
-            y -= 60f;
+            _rows.Add(new MenuRow { Kind = kind, BuildBtn = b.GetComponent<Button>(),
+                                    BuildLbl = b.transform.GetChild(0).GetComponent<Text>(),
+                                    CostTxt = cost, Card = card.GetComponent<Image>() });
+            y -= (rowH + 8f);
         }
     }
 
-    void BuildUpgrade(int slot, SmallHexStructure s)
+    void RefreshMenu()
     {
-        var gm   = GameManager.Instance;
-        var cur  = StructureCatalog.Get(s.Kind, s.Level);
-        int maxL = StructureCatalog.MaxLevel(s.Kind);
+        if (_rows.Count == 0 || _hex == null) return;
+        var gm = GameManager.Instance;
+        int free = FirstFreePlot();
+        foreach (var r in _rows)
+        {
+            var d       = StructureCatalog.Get(r.Kind, 1);
+            bool biomeOk = StructureCatalog.BuildableOn(r.Kind, _hex.Biome, _hex.IsMountain);
+            bool hasFree = free >= 0;
+            bool afford  = gm != null && hasFree && gm.CanBuildStructure(_hex, free, r.Kind);
+            bool enable  = biomeOk && hasFree && afford;
 
-        MkLabel(MkRow(_detailGO, -14f, 30f), $"{cur.DisplayName}  L{s.Level}/{maxL}", 18, FontStyle.Bold,
+            r.BuildBtn.interactable = enable;
+            r.BuildLbl.text = !biomeOk ? "N/A" : !hasFree ? "FULL" : "BUILD";
+
+            if (!biomeOk)
+            {
+                r.CostTxt.text  = StructureCatalog.BiomeRequirement(r.Kind);
+                r.CostTxt.color = new Color(0.62f,0.20f,0.14f);
+            }
+            else
+            {
+                r.CostTxt.text  = $"{CostStr(d)}   • {Mathf.RoundToInt(d.BuildSeconds)}s";
+                r.CostTxt.color = afford || !hasFree ? new Color(0.30f,0.22f,0.12f) : new Color(0.72f,0.18f,0.12f);
+            }
+            // Desaturate disallowed rows
+            r.Card.color = biomeOk ? new Color(0.92f,0.85f,0.70f,0.95f) : new Color(0.78f,0.74f,0.68f,0.92f);
+        }
+    }
+
+    // ── Placement hint bar (§1.7) ─────────────────────────────────────────────────
+
+    void BuildPlacingBar()
+    {
+        _placingBar = MkPanel(_canvasGO, "PlacingBar", new Vector2(0.5f,0), new Vector2(0.5f,0),
+            new Vector2(0.5f,0), new Vector2(0f,96f), new Vector2(720f,60f), new Color(0.10f,0.16f,0.28f,0.92f));
+        AddOutline(_placingBar, new Color(0.30f,0.55f,1f,0.8f));
+
+        var hint = MkPanel(_placingBar, "Hint", new Vector2(0,0), new Vector2(1,1), new Vector2(0,0.5f),
+            Vector2.zero, Vector2.zero, new Color(0,0,0,0));
+        var hr = hint.GetComponent<RectTransform>();
+        hr.anchorMin = new Vector2(0,0); hr.anchorMax = new Vector2(1,1);
+        hr.offsetMin = new Vector2(12f,0f); hr.offsetMax = new Vector2(-140f,0f);
+        MkLabel(hint, "Placing… click a glowing plot   (Esc to cancel)", 16, FontStyle.Bold,
                 TextAnchor.MiddleLeft, new Color(0.85f,0.92f,1f));
 
-        string state = s.State == SlotState.Built ? cur.ShortTag
-                                                  : $"Building… {Mathf.CeilToInt(Mathf.Max(0f, s.TimeRemaining))}s";
-        MkLabel(MkRow(_detailGO, -50f, 26f), state, 14, FontStyle.Normal,
-                TextAnchor.MiddleLeft, new Color(0.78f,0.86f,0.70f));
+        var cancel = MkButton(_placingBar, "CANCEL", 15,
+            new Vector2(1,0.5f), new Vector2(1,0.5f), new Vector2(1,0.5f),
+            new Vector2(-8f,0f), new Vector2(118f,44f), new Color(0.42f,0.16f,0.14f));
+        cancel.GetComponent<Button>().onClick.AddListener(ExitPlacement);
 
-        if (s.State == SlotState.Built && s.Level < maxL)
+        _placingBar.SetActive(false);
+    }
+
+    // ════════════════════════════════════════════════════════════════════════════
+    //  Left-side info popup (§1.8) — construction (cancel) OR built (read-only)
+    // ════════════════════════════════════════════════════════════════════════════
+
+    void ShowInfo(int slot)
+    {
+        CloseInfo();
+        var s = _hex.GetSlot(slot);
+        if (s == null) return;
+        _infoSlot = slot;
+
+        _infoPopup = MkPanel(_canvasGO, "PlotInfo", new Vector2(0,0.5f), new Vector2(0,0.5f),
+            new Vector2(0,0.5f), new Vector2(18f,0f), new Vector2(300f,320f), new Color(0.86f,0.78f,0.62f,0.97f));
+        AddOutline(_infoPopup, new Color(0.30f,0.20f,0.10f,0.85f));
+
+        var x = MkButton(_infoPopup, "✕", 16,
+            new Vector2(1,1), new Vector2(1,1), new Vector2(1,1),
+            new Vector2(-8f,-8f), new Vector2(30f,30f), new Color(0.42f,0.18f,0.14f));
+        x.GetComponent<Button>().onClick.AddListener(CloseInfo);
+
+        var d    = StructureCatalog.Get(s.Kind, s.Level);
+        int maxL = StructureCatalog.MaxLevel(s.Kind);
+
+        // Icon (REUSE BuildingArt.GetIcon)
+        var icon = new GameObject("Icon");
+        icon.transform.SetParent(_infoPopup.transform, false);
+        var irt = icon.AddComponent<RectTransform>();
+        irt.anchorMin = new Vector2(0,1); irt.anchorMax = new Vector2(0,1); irt.pivot = new Vector2(0,1);
+        irt.anchoredPosition = new Vector2(14f,-12f); irt.sizeDelta = new Vector2(56f,56f);
+        var iimg = icon.AddComponent<Image>();
+        iimg.sprite = BuildingArt.GetIcon(ArtType(s.Kind));
+        iimg.preserveAspect = true;
+
+        var title = MkLabel(_infoPopup, $"{d.DisplayName}  L{s.Level}/{maxL}", 18, FontStyle.Bold,
+                            TextAnchor.UpperLeft, new Color(0.20f,0.14f,0.07f));
+        title.rectTransform.offsetMin = new Vector2(78f, 0f);
+        title.rectTransform.offsetMax = new Vector2(-40f, -22f);
+
+        var desc = MkLabel(MkRow(_infoPopup, -76f, 70f), d.Description, 13, FontStyle.Normal,
+                           TextAnchor.UpperLeft, new Color(0.32f,0.24f,0.15f));
+        desc.rectTransform.offsetMin = new Vector2(14f, -70f);
+        desc.rectTransform.offsetMax = new Vector2(-14f, 0f);
+
+        if (s.State == SlotState.UnderConstruction)
         {
-            var next   = StructureCatalog.Get(s.Kind, s.Level + 1);
-            bool canUp = gm != null && gm.CanUpgradeStructure(_hex, slot);
+            // Progress bar (bg + green fill) + countdown
+            var barBg = MkPanel(_infoPopup, "BarBg", new Vector2(0.5f,0.5f), new Vector2(0.5f,0.5f),
+                new Vector2(0.5f,0.5f), new Vector2(0f,-6f), new Vector2(256f,24f), new Color(0.20f,0.16f,0.10f,0.9f));
+            var fillGO = MkPanel(barBg, "Fill", new Vector2(0,0), new Vector2(0,1), new Vector2(0,0.5f),
+                new Vector2(0f,0f), new Vector2(0f,0f), new Color(0.30f,0.65f,0.30f));
+            _progressFill = fillGO.GetComponent<Image>();
+            _progressTxt  = MkLabel(barBg, "", 13, FontStyle.Bold, TextAnchor.MiddleCenter, Color.white);
 
-            MkLabel(MkRow(_detailGO, -88f, 24f), $"Next L{s.Level + 1}: {next.ShortTag}", 13,
-                    FontStyle.Normal, TextAnchor.MiddleLeft, new Color(0.80f,0.82f,0.66f));
-            MkLabel(MkRow(_detailGO, -114f, 24f), "Cost: " + CostStr(next), 13,
-                    FontStyle.Normal, TextAnchor.MiddleLeft,
-                    canUp ? new Color(0.82f,0.80f,0.62f) : new Color(0.95f,0.55f,0.45f));
-
-            var b = MkButton(_detailGO, "Upgrade", 16,
+            var cancel = MkButton(_infoPopup, "CANCEL BUILD", 15,
                 new Vector2(0.5f,0), new Vector2(0.5f,0), new Vector2(0.5f,0),
-                new Vector2(0f,18f), new Vector2(180f,52f),
-                canUp ? new Color(0.20f,0.40f,0.24f) : new Color(0.28f,0.28f,0.30f));
-            var btn = b.GetComponent<Button>();
-            btn.interactable = canUp;
-            int s_ = slot;
-            btn.onClick.AddListener(() =>
+                new Vector2(0f,18f), new Vector2(200f,46f), new Color(0.46f,0.16f,0.14f));
+            int sl = slot;
+            cancel.GetComponent<Button>().onClick.AddListener(() =>
             {
-                GameManager.Instance.StartUpgradeStructure(_hex, s_);
+                GameManager.Instance?.CancelStructure(_hex, sl);
+                CloseInfo();
             });
+            UpdateProgress();
         }
-        else if (s.Level >= maxL && s.State == SlotState.Built)
+        else
         {
-            MkLabel(MkRow(_detailGO, -90f, 24f), "Fully upgraded.", 14, FontStyle.Italic,
-                    TextAnchor.MiddleLeft, new Color(0.70f,0.80f,0.70f));
+            // Built: read-only info (+ in-place upgrade where available — R3 "upgradable in place")
+            _progressFill = null; _progressTxt = null;
+            var gm = GameManager.Instance;
+            if (s.Level < maxL)
+            {
+                var next   = StructureCatalog.Get(s.Kind, s.Level + 1);
+                bool canUp = gm != null && gm.CanUpgradeStructure(_hex, slot);
+                var lbl = MkLabel(MkRow(_infoPopup, -154f, 22f), $"Next L{s.Level + 1}: {next.ShortTag}", 12,
+                                  FontStyle.Normal, TextAnchor.MiddleLeft, new Color(0.32f,0.24f,0.15f));
+                lbl.rectTransform.offsetMin = new Vector2(14f, 0f); lbl.rectTransform.offsetMax = new Vector2(-14f, 0f);
+                var c2 = MkLabel(MkRow(_infoPopup, -176f, 22f), "Cost: " + CostStr(next), 12,
+                                 FontStyle.Bold, TextAnchor.MiddleLeft,
+                                 canUp ? new Color(0.30f,0.22f,0.12f) : new Color(0.72f,0.18f,0.12f));
+                c2.rectTransform.offsetMin = new Vector2(14f, 0f); c2.rectTransform.offsetMax = new Vector2(-14f, 0f);
+
+                var up = MkButton(_infoPopup, "UPGRADE", 15,
+                    new Vector2(0.5f,0), new Vector2(0.5f,0), new Vector2(0.5f,0),
+                    new Vector2(0f,18f), new Vector2(180f,46f),
+                    canUp ? new Color(0.22f,0.46f,0.26f) : new Color(0.40f,0.40f,0.38f));
+                up.GetComponent<Button>().interactable = canUp;
+                int sl = slot;
+                up.GetComponent<Button>().onClick.AddListener(() => GameManager.Instance?.StartUpgradeStructure(_hex, sl));
+            }
+            else
+            {
+                MkLabel(MkRow(_infoPopup, -160f, 24f), "Fully upgraded.", 14, FontStyle.Italic,
+                        TextAnchor.MiddleCenter, new Color(0.30f,0.40f,0.22f));
+            }
         }
     }
 
-    void CloseDetail()
+    void UpdateProgress()
     {
-        if (_detailGO != null) { Destroy(_detailGO); _detailGO = null; }
-        _detailSlot = -1;
+        if (_progressFill == null || _infoSlot < 0) return;
+        var s = _hex.GetSlot(_infoSlot);
+        if (s == null || s.State != SlotState.UnderConstruction) return;
+        float total = Mathf.Max(0.01f, s.BuildDuration);
+        float done  = Mathf.Clamp01(1f - s.TimeRemaining / total);
+        var rt = _progressFill.rectTransform;
+        rt.anchorMin = new Vector2(0,0); rt.anchorMax = new Vector2(done,1);
+        rt.offsetMin = Vector2.zero; rt.offsetMax = Vector2.zero;
+        if (_progressTxt != null) _progressTxt.text = $"{Mathf.CeilToInt(Mathf.Max(0f, s.TimeRemaining))}s";
+    }
+
+    void CloseInfo()
+    {
+        if (_infoPopup != null) Destroy(_infoPopup);
+        _infoPopup = null; _infoSlot = -1; _progressFill = null; _progressTxt = null;
     }
 
     static string CostStr(StructureLevelDef d)
@@ -408,7 +697,6 @@ public class HexManageController : MonoBehaviour
         return go;
     }
 
-    // A full-width row inside the detail panel at vertical offset y (from top), height h.
     GameObject MkRow(GameObject parent, float y, float h)
     {
         var go = new GameObject("Row");
@@ -423,7 +711,7 @@ public class HexManageController : MonoBehaviour
                         Vector2 aMin, Vector2 aMax, Vector2 pivot,
                         Vector2 pos, Vector2 size, Color bg)
     {
-        var go = new GameObject(label + "Btn");
+        var go = new GameObject((string.IsNullOrEmpty(label) ? "Plot" : label) + "Btn");
         go.transform.SetParent(parent.transform, false);
         var rt = go.AddComponent<RectTransform>();
         rt.anchorMin = aMin; rt.anchorMax = aMax; rt.pivot = pivot;
@@ -434,7 +722,7 @@ public class HexManageController : MonoBehaviour
         cb.normalColor      = bg;
         cb.highlightedColor = Color.Lerp(bg, Color.white, 0.22f);
         cb.pressedColor     = Color.Lerp(bg, Color.black, 0.28f);
-        cb.disabledColor    = new Color(0.22f,0.22f,0.22f,0.6f);
+        cb.disabledColor    = new Color(0.55f,0.52f,0.48f,0.7f);
         btn.colors = cb;
 
         var lgo = new GameObject("Lbl");
@@ -445,6 +733,7 @@ public class HexManageController : MonoBehaviour
         var t = lgo.AddComponent<Text>();
         t.text = label; t.font = _font; t.fontSize = fs; t.fontStyle = FontStyle.Bold;
         t.alignment = TextAnchor.MiddleCenter; t.color = Color.white;
+        t.raycastTarget = false;
         return go;
     }
 
@@ -459,6 +748,7 @@ public class HexManageController : MonoBehaviour
         t.text = text; t.font = _font; t.fontSize = fs; t.fontStyle = style;
         t.alignment = anchor; t.color = col;
         t.horizontalOverflow = HorizontalWrapMode.Wrap; t.verticalOverflow = VerticalWrapMode.Overflow;
+        t.raycastTarget = false;
         return t;
     }
 
@@ -492,7 +782,6 @@ public class HexManageController : MonoBehaviour
               ?? Shader.Find("Unlit/Transparent")
               ?? Shader.Find("Unlit/Color")
               ?? Shader.Find("Standard");
-        var m = new Material(sh) { color = c };
-        return m;
+        return new Material(sh) { color = c };
     }
 }

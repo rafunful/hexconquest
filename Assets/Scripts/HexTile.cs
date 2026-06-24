@@ -27,6 +27,8 @@ public class SmallHexStructure
     public int           Level;
     public SlotState     State;          // UnderConstruction → Built
     public float         TimeRemaining;  // construction countdown (seconds)
+    public float         BuildDuration;  // R3 — total seconds of the in-flight build (for progress bars)
+    public bool          IsUpgrading;    // R3 — true while an UPGRADE (not initial build) is in flight
 }
 
 /// <summary>
