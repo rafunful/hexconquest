@@ -36,8 +36,13 @@ public class BattleUnit : MonoBehaviour
     private Vector3 _moveFrom;
     private Vector3 _moveTo;
 
-    // Hex attack range: swordsman = 1 adjacent hex; archer = up to 3 hexes
-    private int AttackHexRange => Data.Type == UnitData.UnitType.Swordsman ? 1 : 3;
+    // R4 — ranged units (Archer/Siege/Mage) fire projectiles; melee (Sword/Spear/Knight) close in.
+    private bool IsRanged => Data.Type == UnitData.UnitType.Archer
+                          || Data.Type == UnitData.UnitType.Siege
+                          || Data.Type == UnitData.UnitType.Mage;
+
+    // Hex attack range: melee = 1 adjacent hex; ranged = up to 3 hexes
+    private int AttackHexRange => IsRanged ? 3 : 1;
 
     private List<BattleUnit> _enemies;
     private BattleUnit       _target;
@@ -98,20 +103,20 @@ public class BattleUnit : MonoBehaviour
 
     void BuildSprite()
     {
-        string charName = IsAttacker ? "Hero"
-                        : Data.Type == UnitData.UnitType.Swordsman ? "Skeleton" : "Monster";
+        // R4 — melee → Skeleton sprite, ranged → Monster sprite (defenders only).
+        string charName = IsAttacker ? "Hero" : (IsRanged ? "Monster" : "Skeleton");
 
         _spriteGO = new GameObject("Sprite");
         _spriteGO.transform.SetParent(transform, false);
 
-        float scale = Data.Type == UnitData.UnitType.Swordsman ? SWORD_SCALE : ARCH_SCALE;
+        float scale = IsRanged ? ARCH_SCALE : SWORD_SCALE;
         _spriteGO.transform.localScale = Vector3.one * scale;
 
         _sr = _spriteGO.AddComponent<SpriteRenderer>();
         _sr.sortingOrder = 50;
         _sr.flipX = !IsAttacker;
 
-        if (IsAttacker && Data.Type == UnitData.UnitType.Archer)
+        if (IsAttacker && IsRanged)
             _sr.color = new Color(0.75f, 1.00f, 0.75f);
 
         _idleFrames = LoadSprites($"Sprites/{charName}/idle_right");
@@ -260,10 +265,11 @@ public class BattleUnit : MonoBehaviour
     void DoAttack(BattleUnit target)
     {
         if (target == null || target.IsDead) return;
-        if (Data.Type == UnitData.UnitType.Archer)
+        if (IsRanged)
             StartCoroutine(FireArrow(target));
         else
-            target.TakeDamage(Data.Attack * _atkMult);
+            // R4 — outgoing melee damage scaled by the RPS counter (attacker type vs target type).
+            target.TakeDamage(Data.Attack * _atkMult * UnitData.CounterMult(Data.Type, target.Data.Type));
     }
 
     IEnumerator FireArrow(BattleUnit target)
@@ -300,7 +306,9 @@ public class BattleUnit : MonoBehaviour
 
             if (Vector3.Distance(proj.transform.position, dest) < 0.25f)
             {
-                if (!target.IsDead) target.TakeDamage(Data.Attack * _atkMult);
+                // R4 — ranged hit also scaled by the RPS counter.
+                if (!target.IsDead)
+                    target.TakeDamage(Data.Attack * _atkMult * UnitData.CounterMult(Data.Type, target.Data.Type));
                 break;
             }
             yield return null;
@@ -344,7 +352,7 @@ public class BattleUnit : MonoBehaviour
         yield return new WaitForSeconds(0.07f);
         if (_sr != null && !IsDead)
         {
-            _sr.color = IsAttacker && Data.Type == UnitData.UnitType.Archer
+            _sr.color = IsAttacker && IsRanged
                 ? new Color(0.80f, 1.00f, 0.80f)
                 : Color.white;
         }

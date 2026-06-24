@@ -545,12 +545,13 @@ public class BattleManager : MonoBehaviour
         keys.Sort((a, b) => Vector3.Dot(_hexPos[b] - ORIGIN, _fwdAxis)
                           .CompareTo(Vector3.Dot(_hexPos[a] - ORIGIN, _fwdAxis)));
 
-        var swords  = FilterByType(units, UnitData.UnitType.Swordsman);
-        var archers = FilterByType(units, UnitData.UnitType.Archer);
+        // R4 — melee (Sword/Spear/Knight) take the front keys; ranged (Archer/Siege/Mage) the back.
+        var melee  = FilterByRanged(units, false);
+        var ranged = FilterByRanged(units, true);
 
         int k = 0;
-        foreach (var ud in swords)  { if (k < keys.Count) SpawnUnit(ud, keys[k++], true); }
-        foreach (var ud in archers) { if (k < keys.Count) SpawnUnit(ud, keys[k++], true); }
+        foreach (var ud in melee)  { if (k < keys.Count) SpawnUnit(ud, keys[k++], true); }
+        foreach (var ud in ranged) { if (k < keys.Count) SpawnUnit(ud, keys[k++], true); }
     }
 
     void PlaceEnemyFormation(List<UnitData> units)
@@ -560,12 +561,13 @@ public class BattleManager : MonoBehaviour
         keys.Sort((a, b) => Vector3.Dot(_hexPos[a] - ORIGIN, _fwdAxis)
                           .CompareTo(Vector3.Dot(_hexPos[b] - ORIGIN, _fwdAxis)));
 
-        var swords  = FilterByType(units, UnitData.UnitType.Swordsman);
-        var archers = FilterByType(units, UnitData.UnitType.Archer);
+        // R4 — melee front, ranged back (mirrors PlacePlayerFormation).
+        var melee  = FilterByRanged(units, false);
+        var ranged = FilterByRanged(units, true);
 
         int k = 0;
-        foreach (var ud in swords)  { if (k < keys.Count) SpawnUnit(ud, keys[k++], false); }
-        foreach (var ud in archers) { if (k < keys.Count) SpawnUnit(ud, keys[k++], false); }
+        foreach (var ud in melee)  { if (k < keys.Count) SpawnUnit(ud, keys[k++], false); }
+        foreach (var ud in ranged) { if (k < keys.Count) SpawnUnit(ud, keys[k++], false); }
     }
 
     void SpawnUnit(UnitData ud, int hexKey, bool isAttacker)
@@ -1063,13 +1065,14 @@ public class BattleManager : MonoBehaviour
 
     void RefreshInfo()
     {
+        // R4 — counts split melee vs ranged (covers all 6 unit types).
         int aS=0,aA=0,dS=0,dA=0;
         foreach (var u in _attackers) if (u!=null&&!u.IsDead)
-            { if (u.Data.Type==UnitData.UnitType.Swordsman) aS++; else aA++; }
+            { if (IsRangedType(u.Data.Type)) aA++; else aS++; }
         foreach (var u in _defenders) if (u!=null&&!u.IsDead)
-            { if (u.Data.Type==UnitData.UnitType.Swordsman) dS++; else dA++; }
-        if (_atkInfo) _atkInfo.text = $"Swords: {aS}   Archers: {aA}";
-        if (_defInfo) _defInfo.text = $"Swords: {dS}   Archers: {dA}";
+            { if (IsRangedType(u.Data.Type)) dA++; else dS++; }
+        if (_atkInfo) _atkInfo.text = $"Melee: {aS}   Ranged: {aA}";
+        if (_defInfo) _defInfo.text = $"Melee: {dS}   Ranged: {dA}";
     }
 
     bool HasAlive(List<BattleUnit> list)
@@ -1089,6 +1092,17 @@ public class BattleManager : MonoBehaviour
     {
         var out_ = new List<UnitData>();
         foreach (var u in src) if (u.Type == t) out_.Add(u);
+        return out_;
+    }
+
+    // R4 — ranged = Archer/Siege/Mage; everything else is melee.
+    public static bool IsRangedType(UnitData.UnitType t) =>
+        t == UnitData.UnitType.Archer || t == UnitData.UnitType.Siege || t == UnitData.UnitType.Mage;
+
+    List<UnitData> FilterByRanged(List<UnitData> src, bool ranged)
+    {
+        var out_ = new List<UnitData>();
+        foreach (var u in src) if (IsRangedType(u.Type) == ranged) out_.Add(u);
         return out_;
     }
 

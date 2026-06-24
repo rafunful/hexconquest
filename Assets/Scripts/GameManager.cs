@@ -33,6 +33,23 @@ public class GameManager : MonoBehaviour
     public int People  { get; private set; }
     public int PopCap  { get; private set; }
     public int ArmyCap { get; private set; } = ARMY_CAP_BASE;
+
+    // ── R4: mage population pool (separate from human People) ────────────────────
+    /// <summary>Mage-population pool = floor(TotalPopulation / 100). Mages are raised from this.</summary>
+    public int MagePop { get; private set; }
+    /// <summary>Mage-pop currently consumed by living mages across all armies.</summary>
+    public int MagePopUsed => LivingMageCount();
+    /// <summary>R4 fix: total human population = settlement civilians (People) + living human SOLDIERS.
+    /// Spec "raised units count in population": the 10% army cap is off this total (so recruiting a
+    /// civilian into the army is pop-neutral and the cap doesn't shrink). People stays civilian-only
+    /// for occupancy-scaled income (soldiers don't work settlements).</summary>
+    public int TotalPopulation => People + LivingHumanCount();
+    /// <summary>Realm soft-cap on raisable HUMAN units: min(ArmyCap, 10% of TotalPopulation). UI readout.</summary>
+    public int MaxRaisable => Mathf.Min(ArmyCap, Mathf.FloorToInt(TotalPopulation * 0.10f));
+    // R4 fix (B1): recruits in their 5s muster aren't in army.Units yet — track pending so the
+    // 6/ArmyCap/10%/mage gates count them (else spam-clicking Raise busts the caps).
+    int[] _pendingByArmy;
+    int   _pendingHuman, _pendingMage;
     /// <summary>Keeps temporarily deactivated this tick because the realm can't feed them.</summary>
     public int StarvingKeeps { get; private set; }
 
@@ -103,6 +120,8 @@ public class GameManager : MonoBehaviour
     public event Action<HexTile>           OnBuildingsChanged;
     // R3 — an owned hex's inner-plot structures changed (built/upgraded/finished) → UI refresh
     public event Action<HexTile>           OnStructuresChanged;
+    // R4 — an army's unit roster changed (raise/disband/death) → army-management UI refresh
+    public event Action                    OnArmiesChanged;
 
     static bool PointerOverUI() =>
         UnityEngine.EventSystems.EventSystem.current != null &&
@@ -402,13 +421,13 @@ public class GameManager : MonoBehaviour
         OnTileSelected?.Invoke(tile);
     }
 
-    /// <summary>Spawns the two starting armies on passable land adjacent to the founded capital.</summary>
+    /// <summary>Spawns the two starting armies on passable land adjacent to the founded capital.
+    /// R4 — armies start EMPTY (no units); the player raises units from a Barracks settlement.</summary>
     void SpawnStartingArmies(HexTile capital)
     {
         _armies[0] = new ArmyData(0);
         _armies[1] = new ArmyData(1);
-        _armies[0].Units = CreateDefaultArmy();
-        _armies[1].Units = CreateDefaultArmy();
+        // R4: no CreateDefaultArmy — Units lists start empty (ArmyData ctor already inits them).
 
         var spots = new List<HexTile>();
         foreach (var nb in capital.Neighbors)
@@ -782,7 +801,8 @@ public class GameManager : MonoBehaviour
     {
         var army = _armies[idx];
         if (army == null) return;
-        _mover.SetParkedOnSettlement(idx, !army.IsBusy && IsSettled(army.CurrentTile));
+        // R4 — an empty army (0 units) shows no banner; only park a living army on a settlement.
+        _mover.SetParkedOnSettlement(idx, !army.IsBusy && army.IsAlive && IsSettled(army.CurrentTile));
     }
 
     // ── Army action bar: Move / Camp / Occupy ───────────────────────────────────
@@ -1046,9 +1066,11 @@ public class GameManager : MonoBehaviour
     void OnBattleComplete(ArmyData army, TerritoryGroup group, bool won)
     {
         army.Units.RemoveAll(u => !u.IsAlive);
+        OnArmiesChanged?.Invoke();   // R4 — roster changed (casualties)
 
         if (won)
         {
+            AwardCombatPayout(army, group);   // R4 — plunder + captured population
             group.SetBeastDefeated();
             OnTileSelected?.Invoke(SelectedTile ?? army.CurrentTile);
             StartCoroutine(ConquestCoroutine(army, group));
@@ -1080,6 +1102,38 @@ public class GameManager : MonoBehaviour
         OnTerritoryOccupied?.Invoke(army.CurrentTile);
         army.IsBusy = false;
         RefreshParked(idx);
+    }
+
+    /// <summary>R4 — on a won battle: plunder per defeated garrison unit + a one-time clear bonus,
+    /// plus captured population added (clamped to housing) to the nearest owned settlement.</summary>
+    void AwardCombatPayout(ArmyData army, TerritoryGroup group)
+    {
+        var defenders = BattleContext.DefenderUnits;
+        int n = 0;
+        if (defenders != null)
+            foreach (var u in defenders) if (!u.IsAlive) n++;
+        if (n <= 0) return;
+
+        Gold += n * 6 + 25;   // +6 Gold/kill +25 one-time clear bonus
+        Food += n * 4;
+        Wood += n * 6;
+
+        // Captured pop = ceil(N/3) → nearest owned settlement, clamped to its free housing.
+        int captured = Mathf.CeilToInt(n / 3f);
+        if (captured > 0)
+        {
+            var s = FindNearestOwnedSettlement(army.CurrentTile) ?? CastleTile;
+            if (s != null)
+            {
+                int cap = SettlementHousingCap(s);
+                int room = Mathf.Max(0, cap - s.SettlePopulation);
+                int add  = Mathf.Min(captured, room);
+                if (add > 0) s.SetSettlePopulation(s.SettlePopulation + add);
+            }
+        }
+
+        OnResourcesChanged?.Invoke(Food, Wood, Stone, Gold, Mana);
+        RecomputePopulation();
     }
 
     // ── Action: Occupy Territory (move-then-claim, used by territory popup) ──────
@@ -1118,6 +1172,251 @@ public class GameManager : MonoBehaviour
         OnTerritoryOccupied?.Invoke(tile);
         army.IsBusy = false;
         RefreshParked(idx);
+    }
+
+    // ── R4: recruitment + disband (army-management menu) ────────────────────────
+    // Barracks-gated, 5s raise (mirrors the settlement build / WallCoroutine flow). Costs are the
+    // 5-resource recruit table; the Mage's cost is MANA (gives magic a sink). Human units consume
+    // population from the chosen settlement's pool; mages consume the MagePop pool.
+
+    /// <summary>5-resource + population cost for raising one unit (R4 tuned table).</summary>
+    public struct RecruitCost { public int Food, Wood, Stone, Gold, Mana, Pop; }
+
+    public static RecruitCost CostOf(UnitData.UnitType type)
+    {
+        switch (type)
+        {
+            case UnitData.UnitType.Swordsman: return new RecruitCost { Food = 15, Wood = 15, Pop = 1 };
+            case UnitData.UnitType.Spearman:  return new RecruitCost { Food = 10, Wood = 20, Pop = 1 };
+            case UnitData.UnitType.Archer:    return new RecruitCost { Food = 10, Wood = 25, Pop = 1 };
+            case UnitData.UnitType.Knight:    return new RecruitCost { Food = 30, Wood = 20, Gold = 20, Pop = 2 };
+            case UnitData.UnitType.Siege:     return new RecruitCost { Wood = 40, Stone = 40, Gold = 30, Pop = 1 };
+            default: /* Mage */               return new RecruitCost { Mana = 60, Pop = 1 };   // Pop = 1 MagePop
+        }
+    }
+
+    bool CanAffordRecruit(RecruitCost c) =>
+        Food >= c.Food && Wood >= c.Wood && Stone >= c.Stone && Gold >= c.Gold && Mana >= c.Mana;
+
+    void SpendRecruit(RecruitCost c)
+    {
+        Food  = Mathf.Max(0, Food  - c.Food);
+        Wood  = Mathf.Max(0, Wood  - c.Wood);
+        Stone = Mathf.Max(0, Stone - c.Stone);
+        Gold  = Mathf.Max(0, Gold  - c.Gold);
+        Mana  = Mathf.Max(0, Mana  - c.Mana);
+        OnResourcesChanged?.Invoke(Food, Wood, Stone, Gold, Mana);
+    }
+
+    /// <summary>A settlement can train units when it has a BUILT Barracks or Royal Barracks.</summary>
+    static bool HasBarracks(HexTile s)
+    {
+        if (s == null) return false;
+        var b = s.GetBuilding(BuildingKind.Barracks);
+        if (b != null && b.State == SlotState.Built) return true;
+        var rb = s.GetBuilding(BuildingKind.RoyalBarracks);
+        return rb != null && rb.State == SlotState.Built;
+    }
+
+    int LivingMageCount()
+    {
+        int n = 0;
+        for (int i = 0; i < _armies.Length; i++)
+        {
+            var a = _armies[i]; if (a == null) continue;
+            foreach (var u in a.Units) if (u.IsAlive && u.Type == UnitData.UnitType.Mage) n++;
+        }
+        return n;
+    }
+
+    int LivingHumanCount()
+    {
+        int n = 0;
+        for (int i = 0; i < _armies.Length; i++)
+        {
+            var a = _armies[i]; if (a == null) continue;
+            foreach (var u in a.Units) if (u.IsAlive && u.Type != UnitData.UnitType.Mage) n++;
+        }
+        return n;
+    }
+
+    /// <summary>Total living units across all armies (counted against ArmyCap).</summary>
+    public int TotalUnitsOwned()
+    {
+        int n = 0;
+        for (int i = 0; i < _armies.Length; i++)
+        {
+            var a = _armies[i]; if (a == null) continue;
+            foreach (var u in a.Units) if (u.IsAlive) n++;
+        }
+        return n;
+    }
+
+    /// <summary>Owned, built settlements that can train units (have a Barracks/Royal Barracks). UI list.</summary>
+    public List<HexTile> RaisePoints()
+    {
+        var list = new List<HexTile>();
+        if (_grid == null) return list;
+        foreach (var grp in _grid.AllGroups())
+        {
+            if (!grp.IsOwned) continue;
+            foreach (var m in grp.Members)
+                if (m.SettleState == SlotState.Built && HasBarracks(m)) list.Add(m);
+        }
+        return list;
+    }
+
+    HexTile FindNearestOwnedSettlement(HexTile from)
+    {
+        if (_grid == null) return CastleTile;
+        HexTile best = null; float bd = float.MaxValue;
+        foreach (var grp in _grid.AllGroups())
+        {
+            if (!grp.IsOwned) continue;
+            foreach (var m in grp.Members)
+            {
+                if (m.SettleState != SlotState.Built) continue;
+                float d = (from != null)
+                    ? Vector3.Distance(from.transform.position, m.transform.position) : 0f;
+                if (d < bd) { bd = d; best = m; }
+            }
+        }
+        return best;
+    }
+
+    /// <summary>Per-settlement housing cap (tier housing + building housing) — captured-pop clamp.</summary>
+    static int SettlementHousingCap(HexTile s) =>
+        s == null ? 0 : Settlements.Get(s.Settle, s.SettleTier).Housing + s.SumBuildingHousing();
+
+    public bool CanRecruit(HexTile settlement, UnitData.UnitType type, int armyIndex) =>
+        CanRecruit(settlement, type, armyIndex, out _);
+
+    /// <summary>All R4 recruitment gates. <paramref name="reason"/> carries a UI-facing block message.</summary>
+    public bool CanRecruit(HexTile settlement, UnitData.UnitType type, int armyIndex, out string reason)
+    {
+        reason = null;
+        if (!GameplayEnabled)                                          { reason = "not ready";        return false; }
+        if (settlement == null || !settlement.IsOwned
+            || settlement.SettleState != SlotState.Built)             { reason = "pick a settlement"; return false; }
+        if (!HasBarracks(settlement))                                 { reason = "needs Barracks";    return false; }
+        if (armyIndex < 0 || armyIndex >= _armies.Length
+            || _armies[armyIndex] == null)                           { reason = "no army";           return false; }
+        var army = _armies[armyIndex];
+        if (army.IsBusy)                                              { reason = "army busy";         return false; }
+        _pendingByArmy ??= new int[_armies.Length];
+        // R4 fix (B1): include in-muster recruits (pending) so rapid Raise clicks can't bust caps.
+        if (TotalUnitsOwned() + _pendingHuman + _pendingMage >= ArmyCap) { reason = "army cap reached"; return false; }
+        if (army.Units.FindAll(u => u.IsAlive).Count + _pendingByArmy[armyIndex] >= 6)
+                                                                     { reason = "army full (6)";      return false; }
+
+        var cost = CostOf(type);
+        if (type == UnitData.UnitType.Mage)
+        {
+            if (MagePop <= 0)                                        { reason = "no mage pop";        return false; }
+            if (MagePopUsed + _pendingMage + 1 > MagePop)            { reason = "mage pop full";      return false; }
+            if (LivingMageCount() + _pendingMage + 1 > Mathf.FloorToInt(MagePop * 0.40f))
+                                                                     { reason = "mage cap (40%)";     return false; }
+        }
+        else
+        {
+            if (LivingHumanCount() + _pendingHuman + 1 > Mathf.FloorToInt(TotalPopulation * 0.10f))
+                                                                     { reason = "pop cap (10%)";      return false; }
+            if (settlement.SettlePopulation < cost.Pop)             { reason = "settlement pop low";  return false; }
+        }
+        if (!CanAffordRecruit(cost))                                 { reason = "can't afford";       return false; }
+        return true;
+    }
+
+    /// <summary>Spend the cost + consume population now, then add the unit after a 5s muster (R4).</summary>
+    public void RaiseArmy(HexTile settlement, UnitData.UnitType type, int armyIndex)
+    {
+        if (!CanRecruit(settlement, type, armyIndex, out _)) return;
+        var cost = CostOf(type);
+        SpendRecruit(cost);
+        // Consume population: humans leave the chosen settlement's pool; mages draw on MagePop
+        // (which is derived from People, so it frees automatically when the mage is disbanded/dies).
+        if (type != UnitData.UnitType.Mage)
+            settlement.SetSettlePopulation(settlement.SettlePopulation - cost.Pop);
+        // R4 fix (B1): reserve this recruit while it musters so caps count it.
+        _pendingByArmy ??= new int[_armies.Length];
+        _pendingByArmy[armyIndex]++;
+        if (type == UnitData.UnitType.Mage) _pendingMage++; else _pendingHuman++;
+        RecomputePopulation();
+        OnArmiesChanged?.Invoke();
+        StartCoroutine(RaiseCoroutine(type, armyIndex));
+    }
+
+    IEnumerator RaiseCoroutine(UnitData.UnitType type, int armyIndex)
+    {
+        int idx = armyIndex;
+        float t = 5f;
+        while (t > 0f)
+        {
+            if (_mover.IsArmyAlive(idx)) _mover.ShowAboveText(idx, $"Mustering: {Mathf.CeilToInt(t)}");
+            t -= Time.deltaTime;
+            yield return null;
+        }
+        if (_mover.IsArmyAlive(idx)) _mover.HideAboveText(idx);
+
+        var army = _armies[idx];
+        if (army != null) army.Units.Add(new UnitData(type));
+        // R4 fix (B1): muster done — release the reservation (the unit now counts as a real one).
+        if (_pendingByArmy != null && _pendingByArmy[idx] > 0) _pendingByArmy[idx]--;
+        if (type == UnitData.UnitType.Mage) { if (_pendingMage > 0) _pendingMage--; }
+        else                                { if (_pendingHuman > 0) _pendingHuman--; }
+        RefreshParked(idx);
+        RecomputePopulation();
+        OnArmiesChanged?.Invoke();
+    }
+
+    /// <summary>Disband up to <paramref name="count"/> units of <paramref name="type"/> from one army.
+    /// Returns 50% of their population to the nearest owned settlement; upkeep stops automatically.</summary>
+    public void DisbandFromArmy(int armyIndex, UnitData.UnitType type, int count)
+    {
+        if (armyIndex < 0 || armyIndex >= _armies.Length) return;
+        var army = _armies[armyIndex]; if (army == null) return;
+        if (army.IsBusy) return;   // R4 fix (R3): don't mutate an army that's in battle/moving
+        int removed = 0;
+        for (int i = army.Units.Count - 1; i >= 0 && removed < count; i--)
+            if (army.Units[i].Type == type) { army.Units.RemoveAt(i); removed++; }
+        if (removed == 0) return;
+        RefundDisbanded(type, removed, army.CurrentTile);
+        RefreshParked(armyIndex);
+        RecomputePopulation();
+        OnArmiesChanged?.Invoke();
+    }
+
+    /// <summary>Disband <paramref name="count"/> units spread evenly (drains the largest army first).</summary>
+    public void DisbandEven(int count)
+    {
+        for (int k = 0; k < count; k++)
+        {
+            int best = -1, bestN = 0;
+            for (int i = 0; i < _armies.Length; i++)
+            {
+                var a = _armies[i]; if (a == null || a.IsBusy) continue;   // R4 fix (R3): skip in-battle armies
+                if (a.Units.Count > bestN) { bestN = a.Units.Count; best = i; }
+            }
+            if (best < 0) break;
+            var army = _armies[best];
+            var u = army.Units[army.Units.Count - 1];
+            army.Units.RemoveAt(army.Units.Count - 1);
+            RefundDisbanded(u.Type, 1, army.CurrentTile);
+        }
+        for (int i = 0; i < _armies.Length; i++) RefreshParked(i);
+        RecomputePopulation();
+        OnArmiesChanged?.Invoke();
+    }
+
+    /// <summary>Return 50% of disbanded population (humans only) to the nearest owned settlement.</summary>
+    void RefundDisbanded(UnitData.UnitType type, int removed, HexTile near)
+    {
+        if (type == UnitData.UnitType.Mage) return;   // mage-pop is derived; nothing to return
+        var s = FindNearestOwnedSettlement(near) ?? CastleTile;
+        if (s == null) return;
+        // R4 fix (B2): round-half-up so disbanding a single 1-pop unit returns pop (floor gave 0).
+        int back = Mathf.FloorToInt(CostOf(type).Pop * removed * 0.5f + 0.5f);
+        if (back > 0) s.SetSettlePopulation(s.SettlePopulation + back);
     }
 
     // ── Economy: occupancy-scaled income / population tick (every 5s) ───────────
@@ -1258,8 +1557,22 @@ public class GameManager : MonoBehaviour
         Gold  += RoundUp(a.BaseGold  * occupancy);
         Stone += RoundUp(a.BaseStone * occupancy);   // Mine stone (settlement income)
 
-        // upkeep (floor — player-friendly), scaled by same occupancy
-        int payF = Mathf.FloorToInt(a.ActiveUpkeep * occupancy);
+        // R4 — army upkeep: sum Food + Gold over all living units in every army.
+        int armyFood = 0, armyGold = 0;
+        for (int ai = 0; ai < _armies.Length; ai++)
+        {
+            var ar = _armies[ai]; if (ar == null) continue;
+            foreach (var u in ar.Units)
+            {
+                if (!u.IsAlive) continue;
+                armyFood += Mathf.RoundToInt(u.UpkeepFood);
+                armyGold += Mathf.RoundToInt(u.UpkeepGold);
+            }
+        }
+        Gold = Mathf.Max(0, Gold - armyGold);   // R4 — gold upkeep (elites/machines/mages)
+
+        // upkeep (floor — player-friendly), scaled by same occupancy; + flat army food upkeep
+        int payF = Mathf.FloorToInt(a.ActiveUpkeep * occupancy) + armyFood;
         int foodDeficit = Mathf.Max(0, payF - Food);
         Food = Mathf.Max(0, Food - payF);
 
@@ -1283,8 +1596,35 @@ public class GameManager : MonoBehaviour
         Food = Mathf.Max(0, Food); Wood = Mathf.Max(0, Wood);
         Stone = Mathf.Max(0, Stone); Gold = Mathf.Max(0, Gold); Mana = Mathf.Max(0, Mana);
 
+        MagePop = TotalPopulation / 100;   // R4 — mage-pop pool floor(totalPop/100) [R4 fix: total incl soldiers]
+
+        HealStationedArmies();    // R4 — heal idle armies parked on owned built settlements
+
         OnResourcesChanged?.Invoke(Food, Wood, Stone, Gold, Mana);
         OnPopulationChanged?.Invoke(People, PopCap, ArmyCap);
+    }
+
+    /// <summary>R4 — each idle army parked on an owned BUILT settlement heals +12%/tick (+8% with an
+    /// Apothecary built on that hex), capped at MaxHP.</summary>
+    void HealStationedArmies()
+    {
+        for (int i = 0; i < _armies.Length; i++)
+        {
+            var army = _armies[i];
+            if (army == null || army.IsBusy || !army.IsAlive) continue;
+            var tile = army.CurrentTile;
+            if (tile == null || !tile.IsOwned || tile.SettleState != SlotState.Built) continue;
+
+            float rate = 0.12f;
+            var apoth = tile.GetBuilding(BuildingKind.Apothecary);
+            if (apoth != null && apoth.State == SlotState.Built) rate += 0.08f;
+
+            foreach (var u in army.Units)
+            {
+                if (!u.IsAlive) continue;
+                u.CurrentHP = Mathf.Min(u.MaxHP, u.CurrentHP + u.MaxHP * rate);
+            }
+        }
     }
 
     /// <summary>
@@ -1345,6 +1685,7 @@ public class GameManager : MonoBehaviour
         PopCap  = a.Housing;
         ArmyCap = ARMY_CAP_BASE + a.ArmyCapBonus;
         People  = a.People;
+        MagePop = TotalPopulation / 100;   // R4 — keep mage-pop in sync (total incl soldiers)
         OnPopulationChanged?.Invoke(People, PopCap, ArmyCap);
     }
 
@@ -1395,14 +1736,6 @@ public class GameManager : MonoBehaviour
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
-
-    static List<UnitData> CreateDefaultArmy()
-    {
-        var list = new List<UnitData>();
-        for (int i = 0; i < 3; i++) list.Add(new UnitData(UnitData.UnitType.Swordsman));
-        for (int i = 0; i < 2; i++) list.Add(new UnitData(UnitData.UnitType.Archer));
-        return list;
-    }
 
     static HexTile FindNearestLandNeighbor(HexTile tile)
     {

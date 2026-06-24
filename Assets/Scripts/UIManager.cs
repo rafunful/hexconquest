@@ -71,6 +71,22 @@ public class UIManager : MonoBehaviour
     private GameObject _armyHUD;
     private Button[] _armyBtns = new Button[2];
 
+    // ── R4: army-management menu ────────────────────────────────────────────────
+    private GameObject _armyMenu;
+    private Text       _armyMenuReadout;
+    private Button[]   _menuArmyBtns = new Button[2];
+    private int        _menuArmyIdx;            // army being raised into / disbanded from
+    private HexTile    _raisePoint;             // selected settlement to raise from
+    private readonly List<GameObject> _armyMenuBodyGOs = new List<GameObject>();
+    private HexTile    _lastSettleClickTile;    // double-click → FocusHex tracking
+    private float      _lastSettleClickTime;
+
+    private static readonly UnitData.UnitType[] AllUnitTypes =
+    {
+        UnitData.UnitType.Swordsman, UnitData.UnitType.Spearman, UnitData.UnitType.Archer,
+        UnitData.UnitType.Knight,    UnitData.UnitType.Siege,    UnitData.UnitType.Mage,
+    };
+
     // ── Army action bar (Move / Camp / Occupy) ─────────────────────────────────
     private GameObject _actionBar;
     private Button     _campBtn;
@@ -118,6 +134,7 @@ public class UIManager : MonoBehaviour
         BuildChooserPopup();
         BuildSettlementPopup();
         BuildArmyHUD();
+        BuildArmyMenu();
         BuildHoverLabel();
         BuildActionBar();
         BuildConfirmBox();
@@ -132,6 +149,7 @@ public class UIManager : MonoBehaviour
         _btnTooltip  .SetActive(false);
         _capitalPrompt.SetActive(false);
         _foundCapBtn .gameObject.SetActive(false);
+        _armyMenu    .SetActive(false);
         // Army HUD + action bar stay hidden until the capital is founded (new start-flow).
         _armyHUD     .SetActive(false);
     }
@@ -147,6 +165,7 @@ public class UIManager : MonoBehaviour
         _onTerritoryOccupied = _ => RepopulateCurrentPopup();
         gm.OnTerritoryOccupied    += _onTerritoryOccupied;
         gm.OnArmySelected         += RefreshArmyHUD;
+        gm.OnArmiesChanged        += OnArmiesChanged;
         gm.OnOwnedHexClicked      += OnOwnedHexClicked;
         gm.OnSettlementChanged    += OnSettlementChanged;
         gm.OnBuildingsChanged     += OnBuildingsChanged;
@@ -180,6 +199,7 @@ public class UIManager : MonoBehaviour
         gm.OnPopulationChanged    -= OnPopulationChanged;
         gm.OnWallStateChanged     -= OnWallStateChanged;
         gm.OnArmySelected         -= RefreshArmyHUD;
+        gm.OnArmiesChanged        -= OnArmiesChanged;
         gm.OnOwnedHexClicked      -= OnOwnedHexClicked;
         gm.OnSettlementChanged    -= OnSettlementChanged;
         gm.OnBuildingsChanged     -= OnBuildingsChanged;
@@ -1439,6 +1459,206 @@ public class UIManager : MonoBehaviour
                 ArmyDimColors[i]);
             _armyBtns[i].onClick.AddListener(() => GameManager.Instance.SelectArmy(idx));
         }
+
+        // R4 — "Recruit" opens the army-management menu (sits above the HUD).
+        var mb = NewBtn(panel, "Recruit", 16,
+            V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0,34), V2(160,30),
+            new Color(0.20f,0.34f,0.50f));
+        AddPanelOutline(mb.gameObject, new Color(0.40f,0.55f,0.80f));
+        mb.onClick.AddListener(ToggleArmyMenu);
+    }
+
+    // ════════════════════════════════════════════════════════════════════════════
+    // R4 — Army-management menu (recruit + disband)
+    // ════════════════════════════════════════════════════════════════════════════
+
+    void BuildArmyMenu()
+    {
+        var panel = NewPanel(_canvas.gameObject, "ArmyMenu",
+            V2(0.5f,0.5f), V2(0.5f,0.5f), V2(0.5f,0.5f),
+            V2(0,0), V2(620,560), new Color(0.07f,0.10f,0.17f,0.97f));
+        AddPanelOutline(panel, new Color(0.40f,0.55f,0.80f));
+        _armyMenu = panel;
+
+        var x = NewBtn(panel, "X", 18,
+            V2(0,1), V2(0,1), V2(0,1), V2(10,-10), V2(30,30), new Color(0.40f,0.10f,0.10f));
+        x.onClick.AddListener(() => _armyMenu.SetActive(false));
+
+        NewTxt(panel, "Army Management", 24, FontStyle.Bold, TextAnchor.MiddleCenter,
+            V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0,-30), V2(560,32));
+
+        _armyMenuReadout = NewTxt(panel, "", 17, FontStyle.Normal, TextAnchor.MiddleCenter,
+            V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0,-62), V2(560,26));
+        _armyMenuReadout.color = new Color(0.85f,0.85f,0.66f);
+
+        // Army target toggle
+        NewTxt(panel, "Into army:", 16, FontStyle.Normal, TextAnchor.MiddleRight,
+            V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(-150,-92), V2(120,26));
+        for (int i = 0; i < 2; i++)
+        {
+            int idx = i;
+            _menuArmyBtns[i] = NewBtn(panel, "Army " + (i + 1), 15,
+                V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f),
+                V2(-10 + i * 100, -92), V2(92,28), ArmyDimColors[i]);
+            _menuArmyBtns[i].onClick.AddListener(() => { _menuArmyIdx = idx; PopulateArmyMenu(); });
+        }
+
+        NewImg(panel, V2(0,1), V2(0,1), V2(0,1), V2(14,-116), V2(592,2),
+               new Color(0.40f,0.55f,0.80f,0.5f));
+
+        // Column headers
+        NewTxt(panel, "Raise from (dbl-click → focus):", 15, FontStyle.Bold, TextAnchor.MiddleLeft,
+            V2(0,1), V2(0,1), V2(0,1), V2(16,-124), V2(250,24)).color = new Color(0.78f,0.86f,0.98f);
+        NewTxt(panel, "Units", 15, FontStyle.Bold, TextAnchor.MiddleLeft,
+            V2(0,1), V2(0,1), V2(0,1), V2(290,-124), V2(300,24)).color = new Color(0.78f,0.86f,0.98f);
+
+        // Disband-evenly button (bottom)
+        var de = NewBtn(panel, "Disband Evenly (1)", 16,
+            V2(0.5f,0f), V2(0.5f,0f), V2(0.5f,0f), V2(0,16), V2(220,36),
+            new Color(0.45f,0.22f,0.20f));
+        de.onClick.AddListener(() => { GameManager.Instance.DisbandEven(1); });
+    }
+
+    void ToggleArmyMenu()
+    {
+        if (_armyMenu == null) return;
+        if (_armyMenu.activeSelf) { _armyMenu.SetActive(false); return; }
+        _menuArmyIdx = GameManager.Instance.ActiveArmyIndex;
+        var pts = GameManager.Instance.RaisePoints();
+        if (_raisePoint == null || !pts.Contains(_raisePoint))
+            _raisePoint = pts.Count > 0 ? pts[0] : null;
+        PopulateArmyMenu();
+        PopIn(_armyMenu);
+    }
+
+    void OnArmiesChanged()
+    {
+        if (_armyMenu != null && _armyMenu.activeSelf) PopulateArmyMenu();
+        UpdatePopulationDisplay(GameManager.Instance.People, GameManager.Instance.PopCap,
+                                GameManager.Instance.ArmyCap);
+    }
+
+    void PopulateArmyMenu()
+    {
+        foreach (var go in _armyMenuBodyGOs) if (go != null) Destroy(go);
+        _armyMenuBodyGOs.Clear();
+
+        var gm = GameManager.Instance;
+        if (gm == null) return;
+
+        // Highlight the active army-target toggle.
+        for (int i = 0; i < 2; i++)
+        {
+            if (_menuArmyBtns[i] == null) continue;
+            var c = (i == _menuArmyIdx) ? ArmyActiveColors[i] : ArmyDimColors[i];
+            var img = _menuArmyBtns[i].GetComponent<Image>(); if (img != null) img.color = c;
+            var cb = _menuArmyBtns[i].colors; cb.normalColor = c;
+            cb.highlightedColor = Color.Lerp(c, Color.white, 0.25f);
+            _menuArmyBtns[i].colors = cb;
+        }
+
+        // Readout
+        _armyMenuReadout.text =
+            $"Raised {gm.TotalUnitsOwned()} / {gm.MaxRaisable}     " +
+            $"Mages {gm.MagePopUsed} / {gm.MagePop}";
+
+        // Settlement list (left column)
+        var pts = gm.RaisePoints();
+        float y = -150f;
+        if (pts.Count == 0)
+        {
+            var t = NewTxt(_armyMenu, "No Barracks settlement.\nBuild a Barracks first.", 14,
+                FontStyle.Italic, TextAnchor.UpperLeft,
+                V2(0,1), V2(0,1), V2(0,1), V2(16,y), V2(255,60));
+            t.color = new Color(0.85f,0.6f,0.55f);
+            _armyMenuBodyGOs.Add(t.gameObject);
+        }
+        foreach (var s in pts)
+        {
+            var settle = s;
+            bool sel = (s == _raisePoint);
+            string label = $"{s.Settle} {s.SettleTier}  (pop {s.SettlePopulation})";
+            var b = NewBtn(_armyMenu, label, 14,
+                V2(0,1), V2(0,1), V2(0,1), V2(16,y), V2(255,30),
+                sel ? new Color(0.22f,0.40f,0.30f) : new Color(0.16f,0.20f,0.28f));
+            b.onClick.AddListener(() => OnRaisePointClicked(settle));
+            _armyMenuBodyGOs.Add(b.gameObject);
+            y -= 34f;
+        }
+
+        // Unit-type rows (right column)
+        float ry = -150f;
+        foreach (var type in AllUnitTypes)
+        {
+            var t = type;
+            var cost = GameManager.CostOf(type);
+            int have = CountInArmy(_menuArmyIdx, type);
+
+            var row = NewTxt(_armyMenu, $"{type}  x{have}", 15, FontStyle.Bold, TextAnchor.MiddleLeft,
+                V2(0,1), V2(0,1), V2(0,1), V2(290,ry), V2(180,22));
+            row.color = new Color(0.92f,0.92f,0.80f);
+            _armyMenuBodyGOs.Add(row.gameObject);
+
+            var costTxt = NewTxt(_armyMenu, CostStr(cost), 12, FontStyle.Normal, TextAnchor.MiddleLeft,
+                V2(0,1), V2(0,1), V2(0,1), V2(290,ry-18), V2(180,18));
+            costTxt.color = new Color(0.70f,0.75f,0.62f);
+            _armyMenuBodyGOs.Add(costTxt.gameObject);
+
+            bool canRaise = gm.CanRecruit(_raisePoint, type, _menuArmyIdx, out string reason);
+            var raise = NewBtn(_armyMenu, "Raise", 13,
+                V2(0,1), V2(0,1), V2(0,1), V2(470,ry-9), V2(72,28),
+                new Color(0.20f,0.40f,0.22f));
+            raise.interactable = canRaise;
+            raise.onClick.AddListener(() => GameManager.Instance.RaiseArmy(_raisePoint, t, _menuArmyIdx));
+            AddHoverTooltip(raise.gameObject, canRaise ? $"Raise a {type} (5s)" : reason);
+            _armyMenuBodyGOs.Add(raise.gameObject);
+
+            var dis = NewBtn(_armyMenu, "-1", 14,
+                V2(0,1), V2(0,1), V2(0,1), V2(548,ry-9), V2(48,28),
+                new Color(0.42f,0.20f,0.18f));
+            dis.interactable = have > 0;
+            dis.onClick.AddListener(() => GameManager.Instance.DisbandFromArmy(_menuArmyIdx, t, 1));
+            AddHoverTooltip(dis.gameObject, $"Disband one {type}");
+            _armyMenuBodyGOs.Add(dis.gameObject);
+
+            ry -= 60f;
+        }
+    }
+
+    void OnRaisePointClicked(HexTile tile)
+    {
+        // Double-click the same settlement → focus the camera on it.
+        if (tile == _lastSettleClickTile && Time.unscaledTime - _lastSettleClickTime < 0.35f)
+        {
+            var cam = Camera.main;
+            var cc  = cam != null ? cam.GetComponent<CameraController>() : null;
+            cc?.FocusHex(tile);
+        }
+        _lastSettleClickTile = tile;
+        _lastSettleClickTime = Time.unscaledTime;
+        _raisePoint = tile;
+        PopulateArmyMenu();
+    }
+
+    int CountInArmy(int armyIdx, UnitData.UnitType type)
+    {
+        var army = GameManager.Instance.GetArmy(armyIdx);
+        if (army == null || army.Units == null) return 0;
+        int n = 0;
+        foreach (var u in army.Units) if (u.IsAlive && u.Type == type) n++;
+        return n;
+    }
+
+    static string CostStr(GameManager.RecruitCost c)
+    {
+        var parts = new List<string>();
+        if (c.Food  > 0) parts.Add($"F{c.Food}");
+        if (c.Wood  > 0) parts.Add($"W{c.Wood}");
+        if (c.Stone > 0) parts.Add($"S{c.Stone}");
+        if (c.Gold  > 0) parts.Add($"G{c.Gold}");
+        if (c.Mana  > 0) parts.Add($"M{c.Mana}");
+        parts.Add(c.Mana > 0 && c.Food == 0 && c.Gold == 0 ? $"+{c.Pop} magepop" : $"+{c.Pop} pop");
+        return string.Join("  ", parts);
     }
 
     // ════════════════════════════════════════════════════════════════════════════
