@@ -24,6 +24,15 @@ public static class BattleContext
     public static List<HexTile> DefenderAllHexes;     // all hexes in defending territory
     public static Vector3       AttackDirection;       // normalised XZ: attacker → defender
 
+    // Building-derived combat modifiers (hex building-management feature).
+    // Multipliers (1 = no bonus). Populated in GameManager.LaunchBattle, applied in BattleUnit.
+    public static float AttackerAttackMult  = 1f;
+    public static float AttackerDefenceMult = 1f;
+    public static float DefenderAttackMult  = 1f;   // reserved for future player-vs-player defenders
+    public static float DefenderDefenceMult = 1f;
+    // STUB: Tower "view enemy armies" — set but unconsumed (no vision system / no AI enemy yet).
+    public static bool  AttackerHasVision   = false;
+
     public static void Reset()
     {
         AttackerArmyIndex   = 0;
@@ -36,5 +45,10 @@ public static class BattleContext
         AttackerAllHexes    = null;
         DefenderAllHexes    = null;
         AttackDirection     = Vector3.forward;
+        AttackerAttackMult  = 1f;
+        AttackerDefenceMult = 1f;
+        DefenderAttackMult  = 1f;
+        DefenderDefenceMult = 1f;
+        AttackerHasVision   = false;
     }
 }

@@ -71,28 +71,25 @@ public class TerritoryGroup : MonoBehaviour
     {
         Index     = index;
         Members   = members;
+        // AUDIT M6 — the graph-colour palette no longer tints faces; it drives the border
+        // line only (so adjacent groups stay distinguishable).
         _baseColor = Palette[Mathf.Clamp(colorIndex, 0, Palette.Length - 1)];
 
-        // Colour member hexes with a slight per-hex brightness variation,
-        // then notify each hex it has joined a group so it can:
-        //   • tint its dark border mesh to the group colour (kills black grout lines)
-        //   • resize its face to 96% (hairline gap = subtle hex hint)
-        var rng = new System.Random(index * 7919);
+        // AUDIT M3/M6 — biomes own the face colour. We no longer multiply a green ownership
+        // tint into each hex (that broke batching AND corrupted the biome colour). Just notify
+        // each hex it joined a group so it preserves its biome material, resizes its face to
+        // full size and shows the grey separator hint.
+        Color cliff = AverageBiomeColor(members);   // representative cliff colour (M3)
         foreach (var m in members)
         {
-            float v = 0.88f + (float)rng.NextDouble() * 0.24f; // ±12% brightness variation
-            m.SetTerritoryColor(new Color(
-                Mathf.Clamp01(_baseColor.r * v),
-                Mathf.Clamp01(_baseColor.g * v),
-                Mathf.Clamp01(_baseColor.b * v)));
             m.HideSideExtrusion(); // group provides the cliff; per-hex sides are redundant
-            m.OnJoinGroup(_baseColor); // tint border + resize face → no weird interior lines
+            m.OnJoinGroup(_baseColor);
         }
 
         Outline = ComputeOutline(members);
         if (Outline == null || Outline.Length < 3) return;
 
-        BuildSides(Outline, _baseColor);
+        BuildSides(Outline, cliff);          // AUDIT M3 — cliff = member biome colour, not green
         BuildBorderLine(Outline, _baseColor);
 
         // Place a beast on a random non-resource member tile
@@ -115,6 +112,62 @@ public class TerritoryGroup : MonoBehaviour
 
     // ── Visual builders ───────────────────────────────────────────────────────
 
+    /// <summary>Representative biome colour for the cliff (audit M3) — averaged across members.</summary>
+    static Color AverageBiomeColor(List<HexTile> members)
+    {
+        if (members == null || members.Count == 0) return new Color(0.50f, 0.55f, 0.40f);
+        float r = 0f, g = 0f, b = 0f; int n = 0;
+        foreach (var m in members)
+        {
+            var c = HexTileArt.BiomeColor(m.Biome);
+            r += c.r; g += c.g; b += c.b; n++;
+        }
+        return n == 0 ? new Color(0.50f, 0.55f, 0.40f) : new Color(r / n, g / n, b / n);
+    }
+
+    // ── STEP B — per-vertex top heights so the merged cliff rides the members' raised tops ──
+
+    /// <summary>Top Y at a perimeter vertex = max TopY of member tiles sharing that corner.</summary>
+    float TopYAt(Vector3 v)
+    {
+        const float SQ = 0.01f;
+        float best = float.MinValue;
+        foreach (var m in Members)
+        {
+            if (m == null || m.WorldPoly == null) continue;
+            foreach (var c in m.WorldPoly)
+                if ((c - v).sqrMagnitude < SQ) { if (m.TopY > best) best = m.TopY; break; }
+        }
+        return best == float.MinValue ? RepresentativeTopY() : best;
+    }
+
+    /// <summary>Highest member top — fallback when a vertex can't be matched to a member.</summary>
+    float RepresentativeTopY()
+    {
+        float mx = HexTile.FACE_BASELINE;
+        if (Members != null) foreach (var m in Members) if (m != null && m.TopY > mx) mx = m.TopY;
+        return mx;
+    }
+
+    /// <summary>The Y the merged cliff drops to: the lowest external-neighbour top, clamped
+    /// below the lowest member top so every cliff quad has positive height.</summary>
+    float GroupBottomY()
+    {
+        var memberSet = new HashSet<HexTile>(Members);
+        float externalLow = float.MaxValue, minMember = float.MaxValue;
+        foreach (var m in Members)
+        {
+            if (m == null) continue;
+            if (m.TopY < minMember) minMember = m.TopY;
+            if (m.Neighbors != null)
+                foreach (var nb in m.Neighbors)
+                    if (nb != null && !memberSet.Contains(nb) && nb.TopY < externalLow) externalLow = nb.TopY;
+        }
+        if (minMember == float.MaxValue) minMember = HexTile.FACE_BASELINE;
+        float bottom = externalLow == float.MaxValue ? minMember - 0.25f : externalLow;
+        return Mathf.Min(bottom, minMember - 0.1f);
+    }
+
     /// <summary>Two-tone isometric cliff around the territory perimeter.</summary>
     void BuildSides(Vector3[] outline, Color baseColor)
     {
@@ -128,14 +181,16 @@ public class TerritoryGroup : MonoBehaviour
         var darkVerts  = new List<Vector3>();
         var darkTris   = new List<int>();
 
+        float bottomY = GroupBottomY();
         int N = outline.Length;
         for (int i = 0; i < N; i++)
         {
             int j = (i + 1) % N;
-            var A = new Vector3(outline[i].x,  0f,     outline[i].z);
-            var B = new Vector3(outline[j].x,  0f,     outline[j].z);
-            var C = new Vector3(outline[j].x, -0.25f,  outline[j].z);
-            var D = new Vector3(outline[i].x, -0.25f,  outline[i].z);
+            float topI = TopYAt(outline[i]), topJ = TopYAt(outline[j]);
+            var A = new Vector3(outline[i].x, topI,    outline[i].z);
+            var B = new Vector3(outline[j].x, topJ,    outline[j].z);
+            var C = new Vector3(outline[j].x, bottomY, outline[j].z);
+            var D = new Vector3(outline[i].x, bottomY, outline[i].z);
 
             var edgeDir = new Vector3(B.x - A.x, 0f, B.z - A.z).normalized;
             var norm    = new Vector3(edgeDir.z, 0f, -edgeDir.x);
@@ -179,14 +234,19 @@ public class TerritoryGroup : MonoBehaviour
         _borderLine = go.AddComponent<LineRenderer>();
         _borderLine.useWorldSpace   = true;
         _borderLine.loop            = true;
-        _borderLine.widthMultiplier = 0.22f;
+        _borderLine.widthMultiplier = HexTile.LARGE_LINE_WIDTH;   // same width as grey/red
         _borderLine.sortingOrder    = 3;
-        _borderLine.sharedMaterial  = MakeMat(
-            new Color(baseColor.r * 0.40f, baseColor.g * 0.40f, baseColor.b * 0.40f));
+        // AUDIT M6 — the graph-colouring palette now tints THIS border line (it no longer
+        // tints faces), so adjacent neutral groups stay distinguishable. Owned territories
+        // hide it in favour of the red union outline + dashed inter-territory borders (SetOwned).
+        var bm = new Material(Shader.Find("Sprites/Default") ?? Shader.Find("Unlit/Color"));
+        bm.color = new Color(baseColor.r * 0.7f, baseColor.g * 0.7f, baseColor.b * 0.7f, 0.70f);
+        bm.renderQueue = 3100;
+        _borderLine.sharedMaterial = bm;
 
         _borderLine.positionCount = outline.Length;
-        for (int i = 0; i < outline.Length; i++)
-            _borderLine.SetPosition(i, new Vector3(outline[i].x, 0.09f, outline[i].z));
+        for (int i = 0; i < outline.Length; i++)   // STEP B — ride the members' raised tops
+            _borderLine.SetPosition(i, new Vector3(outline[i].x, TopYAt(outline[i]) + 0.09f, outline[i].z));
     }
 
     // ── Outline computation ───────────────────────────────────────────────────
@@ -285,7 +345,7 @@ public class TerritoryGroup : MonoBehaviour
         else
         {
             _selLine?.gameObject.SetActive(false);
-            if (_borderLine != null) _borderLine.widthMultiplier = 0.10f;
+            if (_borderLine != null) _borderLine.widthMultiplier = HexTile.LARGE_LINE_WIDTH;
         }
     }
 
@@ -304,28 +364,35 @@ public class TerritoryGroup : MonoBehaviour
         _selLine.sharedMaterial = mat;
 
         _selLine.positionCount = Outline.Length;
-        for (int i = 0; i < Outline.Length; i++)
-            _selLine.SetPosition(i, new Vector3(Outline[i].x, 0.12f, Outline[i].z));
+        for (int i = 0; i < Outline.Length; i++)   // STEP B — ride the members' raised tops
+            _selLine.SetPosition(i, new Vector3(Outline[i].x, TopYAt(Outline[i]) + 0.12f, Outline[i].z));
     }
 
     // ── State ─────────────────────────────────────────────────────────────────
 
+    /// <summary>Owner accent for the faint inner rim on owned tiles (audit M6).</summary>
+    static readonly Color OwnerAccent = new Color(1f, 0.86f, 0.32f);
+
     public void SetOwned(bool owned)
     {
         IsOwned = owned;
-        foreach (var m in Members) m.SetOwned(owned);
+        foreach (var m in Members) { m.SetOwnerColor(OwnerAccent); m.SetOwned(owned); }
 
-        if (owned && !HasCastle)
-        {
-            if (_tentGO == null) BuildTentVisual();
-        }
-        else if (!owned)
-        {
-            if (_tentGO != null) { Destroy(_tentGO); _tentGO = null; }
-        }
+        // Owned territories drop their black outline; HexGrid draws the red union outline
+        // and dashed borders between adjacent owned territories instead.
+        if (_borderLine != null) _borderLine.gameObject.SetActive(!owned);
+
+        // No outpost/tent marker — conquered land is simply occupied (the red border
+        // + grey separators show ownership).
+        if (!owned && _tentGO != null) { Destroy(_tentGO); _tentGO = null; }
     }
 
-    public void SetCastle(bool hasCastle)
+    /// <summary>
+    /// Marks this group as the capital territory. <paramref name="target"/> lets the caller
+    /// pin the castle to a SPECIFIC member (the founded tile) instead of the group centroid —
+    /// without it, founding on a non-centroid hex would build a SECOND capital on the centroid.
+    /// </summary>
+    public void SetCastle(bool hasCastle, HexTile target = null)
     {
         HasCastle = hasCastle;
         if (hasCastle)
@@ -334,7 +401,7 @@ public class TerritoryGroup : MonoBehaviour
             SetBeastDefeated();
             if (_tentGO != null) { Destroy(_tentGO); _tentGO = null; }
         }
-        GetCenterMember()?.SetCastle(hasCastle);
+        (target ?? GetCenterMember())?.SetCastle(hasCastle);
     }
 
     /// <summary>Removes the beast from this territory (called after battle is won).</summary>
@@ -433,8 +500,8 @@ public class TerritoryGroup : MonoBehaviour
         _encircledLine.sharedMaterial  = MakeMat(new Color(0.88f, 0.12f, 0.12f));
 
         _encircledLine.positionCount = Outline.Length;
-        for (int i = 0; i < Outline.Length; i++)
-            _encircledLine.SetPosition(i, new Vector3(Outline[i].x, 0.13f, Outline[i].z));
+        for (int i = 0; i < Outline.Length; i++)   // STEP B — ride the members' raised tops
+            _encircledLine.SetPosition(i, new Vector3(Outline[i].x, TopYAt(Outline[i]) + 0.13f, Outline[i].z));
     }
 
     // ── Utility ───────────────────────────────────────────────────────────────

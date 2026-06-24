@@ -20,6 +20,9 @@ public class CharacterMover : MonoBehaviour
     private GameObject[]              _carriedIconGOs  = new GameObject[ARMY_COUNT];
     private GameObject[]              _selDiscs        = new GameObject[ARMY_COUNT];
     private DirectionalSpriteAnimator[] _animators     = new DirectionalSpriteAnimator[ARMY_COUNT];
+    private GameObject[]              _clickZones      = new GameObject[ARMY_COUNT];  // SphereCollider GOs
+    private GameObject[]              _banners         = new GameObject[ARMY_COUNT];  // parked-on-settlement flags
+    private bool[]                    _parked          = new bool[ARMY_COUNT];
 
     // Character sprites per army (must exist under Resources/Sprites/)
     private static readonly string[] ArmyCharacters = { "Hero", "Skeleton" };
@@ -59,10 +62,96 @@ public class CharacterMover : MonoBehaviour
         sc.radius = 0.60f;
         var handler = clickGO.AddComponent<ArmyClickHandler>();
         handler.Init(armyIdx);
+        _clickZones[armyIdx] = clickGO;
 
         // Selection disc (flat cylinder under the army)
         _selDiscs[armyIdx] = BuildSelectionDisc(root, c);
         _selDiscs[armyIdx].SetActive(false);
+
+        _parked[armyIdx] = false;
+        if (_banners[armyIdx] != null) { Destroy(_banners[armyIdx]); _banners[armyIdx] = null; }
+    }
+
+    // ── Parked-on-settlement banner (see docs/P1_DESIGN_clicks.md) ──────────────
+
+    /// <summary>Radius from hex centre to the far (+X/+Z) corner where the banner is planted.</summary>
+    const float BANNER_RADIUS = 1.55f;   // ≈ BigRadius(2.5) * 0.62
+
+    /// <summary>
+    /// Parks/un-parks an army on a settlement. Parked: click-sphere OFF + walking sprite
+    /// HIDDEN + a clickable banner planted at the hex far corner. Un-parked: the reverse.
+    /// </summary>
+    public void SetParkedOnSettlement(int armyIdx, bool parked)
+    {
+        if (armyIdx < 0 || armyIdx >= ARMY_COUNT) return;
+        if (_armyRoots[armyIdx] == null) return;
+        _parked[armyIdx] = parked;
+
+        if (_clickZones[armyIdx] != null)
+        {
+            var sc = _clickZones[armyIdx].GetComponent<SphereCollider>();
+            if (sc != null) sc.enabled = !parked;   // never shadow the hex slab while parked
+        }
+        if (_animators[armyIdx] != null)
+            _animators[armyIdx].gameObject.SetActive(!parked);   // army shown as banner instead
+
+        if (parked)
+        {
+            if (_banners[armyIdx] == null) _banners[armyIdx] = BuildBanner(_armyRoots[armyIdx], armyIdx);
+            _banners[armyIdx].SetActive(true);
+        }
+        else if (_banners[armyIdx] != null)
+        {
+            _banners[armyIdx].SetActive(false);
+        }
+    }
+
+    public bool IsArmyParked(int armyIdx) =>
+        armyIdx >= 0 && armyIdx < ARMY_COUNT && _parked[armyIdx];
+
+    GameObject BuildBanner(GameObject root, int armyIdx)
+    {
+        // Far-corner offset; two armies on one hex get ~45°-split corners so flags stay
+        // disjoint (audit m1): idx0 → normalize(1,0,0.4), idx1 → normalize(0.4,0,1).
+        Vector3 dir = (armyIdx == 0) ? new Vector3(1f, 0f, 0.4f) : new Vector3(0.4f, 0f, 1f);
+        dir = dir.normalized * BANNER_RADIUS;
+
+        var banner = new GameObject("ArmyBanner");
+        banner.transform.SetParent(root.transform, false);
+        // root sits at TileTop (tile.y + 0.55); offset back to tile-local then to far corner.
+        banner.transform.localPosition = new Vector3(dir.x, -0.55f, dir.z);
+
+        Color c = ArmyColors[armyIdx];
+
+        // Pole (thin, tall) — clears whole-hex Town/Keep roofs; capital corner towers ~y0.95.
+        var pole = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        pole.name = "Pole";
+        pole.transform.SetParent(banner.transform, false);
+        pole.transform.localPosition = new Vector3(0f, 0.85f, 0f);
+        pole.transform.localScale    = new Vector3(0.06f, 1.7f, 0.06f);
+        Destroy(pole.GetComponent<Collider>());
+        pole.GetComponent<Renderer>().sharedMaterial = MakeMat(new Color(0.30f, 0.22f, 0.12f));
+
+        // Flag cloth (tinted to army colour)
+        var flag = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        flag.name = "Flag";
+        flag.transform.SetParent(banner.transform, false);
+        flag.transform.localPosition = new Vector3(0.27f, 1.55f, 0f);
+        flag.transform.localScale    = new Vector3(0.5f, 0.34f, 0.04f);
+        Destroy(flag.GetComponent<Collider>());
+        flag.GetComponent<Renderer>().sharedMaterial =
+            MakeMat(new Color(c.r * 1.2f, c.g * 1.2f, c.b * 1.2f, 1f));
+
+        // Click target: a small BoxCollider on the flag only (kept small/high so its screen
+        // box stays disjoint from the settlement centre below).
+        var hit = new GameObject("BannerHit");
+        hit.transform.SetParent(banner.transform, false);
+        hit.transform.localPosition = new Vector3(0.27f, 1.55f, 0f);
+        var bc = hit.AddComponent<BoxCollider>();
+        bc.size = new Vector3(0.55f, 0.45f, 0.18f);
+        hit.AddComponent<ArmyBanner>().Init(armyIdx);
+
+        return banner;
     }
 
     public void MoveAlongPath(int armyIdx, List<HexTile> path, Action onComplete)
@@ -155,8 +244,11 @@ public class CharacterMover : MonoBehaviour
             _aboveTextMeshes[armyIdx] = null;
         }
         // Clear child refs so null-check guards work correctly after Destroy
-        _selDiscs[armyIdx]  = null;
-        _animators[armyIdx] = null;
+        _selDiscs[armyIdx]   = null;
+        _animators[armyIdx]  = null;
+        _clickZones[armyIdx] = null;
+        _banners[armyIdx]    = null;   // destroyed with the root (it was a child)
+        _parked[armyIdx]     = false;
     }
 
     /// <summary>True if the army's root GameObject still exists on the map.</summary>

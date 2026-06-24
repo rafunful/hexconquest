@@ -63,11 +63,18 @@ public class BattleUnit : MonoBehaviour
 
     // ── Public Init ───────────────────────────────────────────────────────────
 
+    // Transient combat modifiers from territory buildings (never written back to UnitData).
+    private float _atkMult = 1f;
+    private float _defMult = 1f;
+
     public void Init(UnitData data, bool isAttacker)
     {
         Data         = data;
         IsAttacker   = isAttacker;
         _attackTimer = Random.Range(0f, data.AttackCooldown * 0.6f);
+
+        _atkMult = isAttacker ? BattleContext.AttackerAttackMult  : BattleContext.DefenderAttackMult;
+        _defMult = isAttacker ? BattleContext.AttackerDefenceMult : BattleContext.DefenderDefenceMult;
 
         BuildShadow();
         BuildSprite();
@@ -256,7 +263,7 @@ public class BattleUnit : MonoBehaviour
         if (Data.Type == UnitData.UnitType.Archer)
             StartCoroutine(FireArrow(target));
         else
-            target.TakeDamage(Data.Attack);
+            target.TakeDamage(Data.Attack * _atkMult);
     }
 
     IEnumerator FireArrow(BattleUnit target)
@@ -293,7 +300,7 @@ public class BattleUnit : MonoBehaviour
 
             if (Vector3.Distance(proj.transform.position, dest) < 0.25f)
             {
-                if (!target.IsDead) target.TakeDamage(Data.Attack);
+                if (!target.IsDead) target.TakeDamage(Data.Attack * _atkMult);
                 break;
             }
             yield return null;
@@ -322,6 +329,7 @@ public class BattleUnit : MonoBehaviour
     public void TakeDamage(float dmg)
     {
         if (IsDead) return;
+        if (_defMult > 0f) dmg /= _defMult;   // higher defence (mult ≥ 1) → less damage taken
         Data.CurrentHP = Mathf.Max(0f, Data.CurrentHP - dmg);
         RefreshHPBar();
         BattleManager.SpawnDamageNumber(transform.position + Vector3.up * 1.8f, dmg);
