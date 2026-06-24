@@ -49,25 +49,26 @@ public static class Settlements
     static readonly SettlementTier[] Tiers =
     {
         // ── CAPITAL (founded; net-positive Food alone; no soft-lock) ──────────────
-        T(SettleKind.Capital,1,"Capital",        0,  0,  0,  0,   8f, 3,  2, 4,  6, 0, 0, 0.10f),
-        T(SettleKind.Capital,2,"Citadel-Capital",40, 60, 30, 20,  30f, 4,  4, 6, 10, 2, 1, 0.18f),
-        T(SettleKind.Capital,3,"Royal Seat",     80,120, 90, 60,  60f, 5,  7, 9, 16, 4, 2, 0.28f),
-        T(SettleKind.Capital,4,"Crown City",    150,220,200,140, 110f, 6, 11,12, 24, 6, 4, 0.40f),
-        T(SettleKind.Capital,5,"Imperial Capital",260,380,380,300,180f,7, 16,16, 34, 8, 6, 0.55f),
+        // R4 rescale (user 2026-06-24): Housing caps are now realistic kingdom populations.
+        T(SettleKind.Capital,1,"Capital",        0,  0,  0,  0,   8f, 3,  2, 4,  100000, 0, 0, 0.10f),
+        T(SettleKind.Capital,2,"Citadel-Capital",40, 60, 30, 20,  30f, 4,  4, 6, 500000, 2, 1, 0.18f),
+        T(SettleKind.Capital,3,"Royal Seat",     80,120, 90, 60,  60f, 5,  7, 9, 1250000, 4, 2, 0.28f),
+        T(SettleKind.Capital,4,"Crown City",    150,220,200,140, 110f, 6, 11,12, 3500000, 6, 4, 0.40f),
+        T(SettleKind.Capital,5,"Imperial Capital",260,380,380,300,180f,7, 16,16, 8000000, 8, 6, 0.55f),
 
         // ── TOWN (Money + Population, NO upkeep) ──────────────────────────────────
-        T(SettleKind.Town,1,"Small Town",   0, 30, 10,  0,  15f, 1,  3, 1,  3, 0, 0, 0.05f),
-        T(SettleKind.Town,2,"Large Town",  20, 70, 40,  0,  35f, 2,  6, 2,  6, 0, 0, 0.08f),
-        T(SettleKind.Town,3,"City",        60,150,110, 40,  70f, 4, 11, 3, 11, 0, 0, 0.12f),
-        T(SettleKind.Town,4,"Metropolis", 120,280,240,120, 120f, 5, 18, 4, 18, 0, 0, 0.16f),
-        T(SettleKind.Town,5,"Megalopolis",220,460,420,260, 190f, 7, 27, 6, 28, 0, 0, 0.20f),
+        T(SettleKind.Town,1,"Small Town",   0, 30, 10,  0,  15f, 1,  3, 1,  50000, 0, 0, 0.05f),
+        T(SettleKind.Town,2,"Large Town",  20, 70, 40,  0,  35f, 2,  6, 2,  250000, 0, 0, 0.08f),
+        T(SettleKind.Town,3,"City",        60,150,110, 40,  70f, 4, 11, 3, 500000, 0, 0, 0.12f),
+        T(SettleKind.Town,4,"Metropolis", 120,280,240,120, 120f, 5, 18, 4, 1350000, 0, 0, 0.16f),
+        T(SettleKind.Town,5,"Megalopolis",220,460,420,260, 190f, 7, 27, 6, 4500000, 0, 0, 0.20f),
 
         // ── KEEP (Housing + ArmyCap + Food upkeep; Stone upkeep removed) ──────────
-        T(SettleKind.Keep,1,"Keep",        0, 40, 40,  0,  20f, 1, 0, 0,  4, 2, 2, 0.25f),
-        T(SettleKind.Keep,2,"Bastion",    20, 90,100,  0,  45f, 2, 1, 0,  7, 3, 3, 0.40f),
-        T(SettleKind.Keep,3,"Stronghold", 40,170,220, 40,  85f, 4, 1, 0, 11, 4, 5, 0.60f),
-        T(SettleKind.Keep,4,"Fortress",   90,300,400,120, 140f, 5, 2, 0, 16, 5, 7, 0.85f),
-        T(SettleKind.Keep,5,"Citadel",   160,480,640,260, 210f, 7, 2, 0, 22, 6,10, 1.10f),
+        T(SettleKind.Keep,1,"Keep",        0, 40, 40,  0,  20f, 1, 0, 0,  25000, 2, 2, 0.25f),
+        T(SettleKind.Keep,2,"Bastion",    20, 90,100,  0,  45f, 2, 1, 0,  75000, 3, 3, 0.40f),
+        T(SettleKind.Keep,3,"Stronghold", 40,170,220, 40,  85f, 4, 1, 0, 175000, 4, 5, 0.60f),
+        T(SettleKind.Keep,4,"Fortress",   90,300,400,120, 140f, 5, 2, 0, 300000, 5, 7, 0.85f),
+        T(SettleKind.Keep,5,"Citadel",   160,480,640,260, 210f, 7, 2, 0, 600000, 6,10, 1.10f),
 
         // ── MINE (mountain-only; produces STONE, no housing/money, small food upkeep) ──
         TMine(1,"Mine",         0, 30,  0,  0,  18f, 1,  2, 0, 1, 0.05f),
@@ -127,5 +128,15 @@ public static class Settlements
         SettleKind.Town    => "Town",
         SettleKind.Keep    => "Keep",
         _ => "—",
+    };
+
+    /// <summary>R4 rescale (user 2026-06-24): population a freshly BUILT settlement seeds with
+    /// (then grows toward its tier Housing cap). Capital 10k, Town/Keep 5k; Mine has no populace.</summary>
+    public static int StartPop(SettleKind kind) => kind switch
+    {
+        SettleKind.Capital => 10000,
+        SettleKind.Town    => 5000,
+        SettleKind.Keep    => 5000,
+        _                  => 0,
     };
 }

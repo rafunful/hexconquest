@@ -906,8 +906,9 @@ public class HexTile : MonoBehaviour
         SettleState         = SlotState.Built;
         SettleTimeRemaining = 0f;
         if (Settle == SettleKind.Capital) HasCastle = true;
-        // R1 — a freshly built settlement seeds a small starting populace; upgrades keep theirs.
-        if (!wasBuilt) SettlePopulation = 2;
+        // R1/R4 — a freshly built settlement seeds its starting populace (R4 rescale: capital 10k,
+        // town/keep 5k; grows toward the tier Housing cap). Upgrades keep their grown population.
+        if (!wasBuilt) SettlePopulation = Settlements.StartPop(Settle);
         SpawnSettlementVisual(construction: false);
     }
 
