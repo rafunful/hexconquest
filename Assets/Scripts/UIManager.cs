@@ -643,6 +643,22 @@ public class UIManager : MonoBehaviour
             y = AddChooserCard(tile, SettleKind.Keep, "Housing + Army cap. Costs food upkeep.", y);
         }
 
+        // R3 — "Develop Plots": drill into this owned hex to build resource structures on its 7 plots.
+        if (StructureCatalog.AnyBuildable(tile))
+        {
+            var dev = NewBtn(_chooserPopup, "Develop Plots", 16,
+                V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0, y), V2(312f, 50f),
+                new Color(0.18f,0.30f,0.40f));
+            var t_ = tile;
+            dev.onClick.AddListener(() =>
+            {
+                HideChooser();
+                GameManager.Instance.ManagePlots(t_);
+            });
+            _chooserBtnGOs.Add(dev.gameObject);
+            y -= 60f;
+        }
+
         var rt = _chooserPopup.GetComponent<RectTransform>();
         rt.sizeDelta = new Vector2(340f, -y + 16f);
     }

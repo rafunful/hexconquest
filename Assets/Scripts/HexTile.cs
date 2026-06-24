@@ -19,6 +19,16 @@ public class SettlementBuilding
     public float        TimeRemaining;  // construction countdown (seconds)
 }
 
+/// <summary>R3 — one structure on an inner small-hex PLOT of an OWNED, passable, NON-settlement
+/// large hex (see StructureCatalog). Lives in HexTile._slots[i]; cleared when ownership is lost.</summary>
+public class SmallHexStructure
+{
+    public StructureKind Kind;
+    public int           Level;
+    public SlotState     State;          // UnderConstruction → Built
+    public float         TimeRemaining;  // construction countdown (seconds)
+}
+
 /// <summary>
 /// One Voronoi territory.  Stores territory state and all its visuals.
 /// SetType() (re-)builds the face mesh so the tile can be reclassified after construction.
@@ -145,6 +155,95 @@ public class HexTile : MonoBehaviour
     public bool WholeHexBuilt => SettleState == SlotState.Built;
     /// <summary>True if a settlement is built or under construction here.</summary>
     public bool HasSettlement => Settle != SettleKind.None && SettleState != SlotState.Empty;
+
+    // ── R3 — inner small-hex PLOT structures (extractors / villages) ─────────────
+    /// <summary>One structure per inner small-hex plot (SLOT_COUNT). Lazy-allocated; only
+    /// meaningful on an owned, passable, non-settlement hex; dropped via ClearSlots on loss.</summary>
+    private SmallHexStructure[] _slots;
+
+    /// <summary>The structure on plot <paramref name="i"/> (built or under construction), else null.</summary>
+    public SmallHexStructure GetSlot(int i)
+    {
+        if (_slots == null || i < 0 || i >= SLOT_COUNT) return null;
+        return _slots[i];
+    }
+
+    /// <summary>Sets plot <paramref name="i"/>'s structure (lazy-allocates the array).</summary>
+    public void SetSlot(int i, SmallHexStructure s)
+    {
+        if (i < 0 || i >= SLOT_COUNT) return;
+        _slots ??= new SmallHexStructure[SLOT_COUNT];
+        _slots[i] = s;
+    }
+
+    /// <summary>Plots are valid (buildable) only on an owned, passable, non-settlement hex.</summary>
+    public bool PlotsAvailable => IsOwned && IsPassable && !HasSettlement;
+
+    /// <summary>Count of plot structures (built + under-construction).</summary>
+    public int BuiltStructureCount   // built only (under-construction excluded)
+    {
+        get
+        {
+            if (_slots == null) return 0;
+            int n = 0;
+            for (int i = 0; i < _slots.Length; i++)
+                if (_slots[i] != null && _slots[i].State == SlotState.Built) n++;
+            return n;
+        }
+    }
+
+    /// <summary>R3 — true if ANY plot holds a structure (built OR under construction). Used to block
+    /// founding a settlement on an already-developed hex (a hex is plots XOR settlement).</summary>
+    public bool HasAnyPlotStructure
+    {
+        get
+        {
+            if (_slots == null) return false;
+            for (int i = 0; i < _slots.Length; i++)
+                if (_slots[i] != null && _slots[i].State != SlotState.Empty) return true;
+            return false;
+        }
+    }
+
+    /// <summary>Σ FoodPerTick of BUILT plot structures (FLAT — not occupancy-scaled).</summary>
+    public int SumStructureFood()  => SumStructure(0);
+    /// <summary>Σ WoodPerTick of BUILT plot structures (Lumberyard — Wood's only source).</summary>
+    public int SumStructureWood()  => SumStructure(1);
+    /// <summary>Σ StonePerTick of BUILT plot structures.</summary>
+    public int SumStructureStone() => SumStructure(2);
+    /// <summary>Σ ManaPerTick of BUILT plot structures.</summary>
+    public int SumStructureMana()  => SumStructure(3);
+    /// <summary>Σ HousingBonus of BUILT plot structures (Village → realm PopCap).</summary>
+    public int SumStructureHousing() => SumStructure(4);
+
+    int SumStructure(int which)
+    {
+        if (_slots == null) return 0;
+        int sum = 0;
+        for (int i = 0; i < _slots.Length; i++)
+        {
+            var s = _slots[i];
+            if (s == null || s.State != SlotState.Built) continue;
+            var d = StructureCatalog.Get(s.Kind, s.Level);
+            sum += which switch
+            {
+                0 => d.FoodPerTick,
+                1 => d.WoodPerTick,
+                2 => d.StonePerTick,
+                3 => d.ManaPerTick,
+                _ => d.HousingBonus,
+            };
+        }
+        return sum;
+    }
+
+    /// <summary>Drops all plot structures (called on ownership loss; see ClearAllSlots). Also drops
+    /// the village population pool, but only on a non-settlement hex (a settlement owns its own pool).</summary>
+    public void ClearSlots()
+    {
+        _slots = null;
+        if (Settle == SettleKind.None) SetSettlePopulation(0);   // R3 — clear village-hex pop pool
+    }
 
     // Map-space site (0…mapW, 0…mapH) used for continent noise
     public Vector2 MapSite { get; private set; }
@@ -822,7 +921,7 @@ public class HexTile : MonoBehaviour
         _buildings?.Clear();       // R2 — losing the shell drops its internal buildings
     }
 
-    public void ClearAllSlots() => ClearSettlement();
+    public void ClearAllSlots() { ClearSettlement(); ClearSlots(); }   // R3 — also drop plot structures on loss
 
     void SpawnSettlementVisual(bool construction)
     {

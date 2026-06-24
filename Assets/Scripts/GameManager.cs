@@ -101,6 +101,8 @@ public class GameManager : MonoBehaviour
     public event Action<HexTile, SettleKind, int, SlotState, int> OnSettlementChanged;
     // R2 — a settlement's internal buildings changed (built/upgraded/finished) → UI refresh
     public event Action<HexTile>           OnBuildingsChanged;
+    // R3 — an owned hex's inner-plot structures changed (built/upgraded/finished) → UI refresh
+    public event Action<HexTile>           OnStructuresChanged;
 
     static bool PointerOverUI() =>
         UnityEngine.EventSystems.EventSystem.current != null &&
@@ -157,6 +159,8 @@ public class GameManager : MonoBehaviour
         if (!GameplayEnabled) return;
         // Territory inspector runs its own camera (disables main) — skip map raycasts.
         if (TerritoryInspector.Instance != null) return;
+        // R3 — while drilled into a hex managing its plots, the overlay owns the clicks.
+        if (HexManageController.IsManaging) return;
         if (!Input.GetMouseButtonDown(0)) return;
         if (PointerOverUI()) return;
 
@@ -428,6 +432,7 @@ public class GameManager : MonoBehaviour
         if (!GameplayEnabled || hex == null) return false;
         if (!hex.IsOwned || !hex.IsPassable || hex.LakeBody != null) return false;   // IsWall excluded by IsPassable
         if (hex.HasSettlement) return false;
+        if (hex.HasAnyPlotStructure) return false;   // R3 — a developed (plots) hex can't also be settled
         if (kind == SettleKind.Mine)                                    // mines only on passable foothills
             return hex.IsMountain && CanAffordTier(EffectiveCost(SettleKind.Mine, 1, hex));
         if (kind != SettleKind.Town && kind != SettleKind.Keep) return false;
@@ -611,6 +616,106 @@ public class GameManager : MonoBehaviour
         b.Level = targetLevel;
         RecomputePopulation();   // Housing buildings raise PopCap immediately
         OnBuildingsChanged?.Invoke(hex);
+    }
+
+    // ── R3: small-hex PLOT structures — drill-in + build (level 1) + upgrade ──────
+    // Mirrors the R2 building flow, but on HexTile plots (one structure per inner small hex) of an
+    // OWNED, passable, NON-settlement hex. Costs are 5-resource; yields are FLAT (see AggregateRealm).
+
+    /// <summary>Drill into an owned non-settlement hex to manage its 7 plots (R3 entry point).</summary>
+    public void ManagePlots(HexTile hex)
+    {
+        if (!GameplayEnabled || hex == null) return;
+        if (!hex.PlotsAvailable) return;
+        var ctrl = HexManageController.Instance;
+        if (ctrl == null)
+        {
+            var go = new GameObject("HexManageController");
+            ctrl = go.AddComponent<HexManageController>();   // Instance is set inside Enter()
+        }
+        ctrl.Enter(hex);
+    }
+
+    /// <summary>5-resource affordability for a structure level (parallel to CanAffordBuilding).</summary>
+    bool CanAffordStructure(StructureLevelDef d) =>
+        Food >= d.CostFood && Wood >= d.CostWood && Stone >= d.CostStone
+        && Gold >= d.CostGold && Mana >= d.CostMana;
+
+    /// <summary>Spends a structure level's 5-resource cost (parallel to SpendBuilding).</summary>
+    void SpendStructure(StructureLevelDef d)
+    {
+        Food -= d.CostFood; Wood -= d.CostWood; Stone -= d.CostStone;
+        Gold -= d.CostGold; Mana -= d.CostMana;
+        OnResourcesChanged?.Invoke(Food, Wood, Stone, Gold, Mana);
+    }
+
+    public bool CanBuildStructure(HexTile hex, int slot, StructureKind kind)
+    {
+        if (!GameplayEnabled || hex == null) return false;
+        if (!hex.PlotsAvailable) return false;
+        if (slot < 0 || slot >= HexTile.SLOT_COUNT) return false;
+        if (hex.GetSlot(slot) != null) return false;                         // plot already taken
+        if (kind == StructureKind.None) return false;
+        if (!StructureCatalog.BuildableOn(kind, hex.Biome, hex.IsMountain)) return false;  // biome gate
+        return CanAffordStructure(StructureCatalog.Get(kind, 1));
+    }
+
+    public void StartStructure(HexTile hex, int slot, StructureKind kind)
+    {
+        if (!CanBuildStructure(hex, slot, kind)) return;
+        var d = StructureCatalog.Get(kind, 1);
+        SpendStructure(d);
+        var s = new SmallHexStructure
+        {
+            Kind = kind, Level = 1, State = SlotState.UnderConstruction, TimeRemaining = d.BuildSeconds,
+        };
+        hex.SetSlot(slot, s);
+        OnStructuresChanged?.Invoke(hex);
+        StartCoroutine(StructureConstructionCoroutine(hex, s, 1));
+    }
+
+    public bool CanUpgradeStructure(HexTile hex, int slot)
+    {
+        if (!GameplayEnabled || hex == null || !hex.PlotsAvailable) return false;
+        if (slot < 0 || slot >= HexTile.SLOT_COUNT) return false;
+        var s = hex.GetSlot(slot);
+        if (s == null || s.State != SlotState.Built) return false;
+        int next = s.Level + 1;
+        if (next > StructureCatalog.MaxLevel(s.Kind)) return false;
+        return CanAffordStructure(StructureCatalog.Get(s.Kind, next));
+    }
+
+    public void StartUpgradeStructure(HexTile hex, int slot)
+    {
+        if (!CanUpgradeStructure(hex, slot)) return;
+        var s    = hex.GetSlot(slot);
+        int next = s.Level + 1;
+        var d    = StructureCatalog.Get(s.Kind, next);
+        SpendStructure(d);
+        s.State         = SlotState.UnderConstruction;
+        s.TimeRemaining = d.BuildSeconds;
+        OnStructuresChanged?.Invoke(hex);
+        StartCoroutine(StructureConstructionCoroutine(hex, s, next));
+    }
+
+    IEnumerator StructureConstructionCoroutine(HexTile hex, SmallHexStructure s, int targetLevel)
+    {
+        // Guard ownership + non-settlement mid-build: losing the hex (ClearSlots) or a settlement
+        // founded on it must cancel the in-flight structure rather than completing on a dead plot.
+        while (s.State == SlotState.UnderConstruction && s.TimeRemaining > 0f
+               && hex.PlotsAvailable)
+        {
+            s.TimeRemaining -= Time.deltaTime;
+            yield return null;
+        }
+        // Re-fetch ownership: if the hex changed hands its _slots were nulled, so this object is orphaned.
+        if (s.State != SlotState.UnderConstruction || !hex.PlotsAvailable)
+            yield break;   // cancelled (ownership lost / settlement founded mid-build)
+        bool housingChanged = StructureCatalog.Get(s.Kind, targetLevel).HousingBonus > 0;
+        s.State = SlotState.Built;
+        s.Level = targetLevel;
+        if (housingChanged) RecomputePopulation();   // Village housing raises PopCap immediately
+        OnStructuresChanged?.Invoke(hex);
     }
 
     // ── Action: Move Army ─────────────────────────────────────────────────────
@@ -1002,6 +1107,8 @@ public class GameManager : MonoBehaviour
         public int BaseFood, BaseGold, BaseStone, Housing, ArmyCapBonus, ActiveUpkeep, Starving;
         public int People;     // R1 — Σ per-settlement population over owned built settlements
         public int BaseMana;   // R2 — Σ building Mana/tick (applied FLAT in Tick, not pop-driven)
+        // R3 — Σ plot-structure yields (extractors). FLAT — applied AFTER occupancy in Tick.
+        public int FlatFood, FlatWood, FlatStone, FlatMana;
     }
 
     /// <summary>
@@ -1054,6 +1161,25 @@ public class GameManager : MonoBehaviour
                     capArmyCap += s.ArmyCapBonus;
                     capUpkeep  += s.UpkeepFood;
                 }
+            }
+        }
+
+        // R3 — second walk over ALL owned hexes: fold built PLOT structures (extractors / villages).
+        // Yields are FLAT (added post-occupancy in Tick); Village Housing raises the realm cap.
+        // Settlement hexes carry no plot structures, but guard anyway (BuiltStructureCount==0 skips).
+        foreach (var grp in _grid.AllGroups())
+        {
+            if (!grp.IsOwned) continue;
+            foreach (var m in grp.Members)
+            {
+                if (m.HasSettlement || m.BuiltStructureCount == 0) continue;
+                a.FlatFood  += m.SumStructureFood();
+                a.FlatWood  += m.SumStructureWood();
+                a.FlatStone += m.SumStructureStone();
+                a.FlatMana  += m.SumStructureMana();
+                a.Housing   += m.SumStructureHousing();   // Village capacity (occupancy denom + PopCap)
+                a.People    += m.SettlePopulation;        // R3 — village-hex pop pool counts toward People
+                                                          // (balances the Housing above so Villages help, not throttle)
             }
         }
 
@@ -1111,6 +1237,13 @@ public class GameManager : MonoBehaviour
 
         Mana += a.BaseMana;   // R2 — Shrine/Library mana is flat (not pop-driven), applied pre-clamp
 
+        // R3 — plot-extractor yields are FLAT (NOT occupancy-scaled): they're worked by realm labor,
+        // not a local pop pool. Wood's ONLY source is the Lumberyard (FlatWood). Applied pre-clamp.
+        Food  += a.FlatFood;
+        Wood  += a.FlatWood;
+        Stone += a.FlatStone;
+        Mana  += a.FlatMana;
+
         Food = Mathf.Max(0, Food); Wood = Mathf.Max(0, Wood);
         Stone = Mathf.Max(0, Stone); Gold = Mathf.Max(0, Gold); Mana = Mathf.Max(0, Mana);
 
@@ -1132,17 +1265,29 @@ public class GameManager : MonoBehaviour
             if (!grp.IsOwned) continue;
             foreach (var m in grp.Members)
             {
-                if (m.SettleState != SlotState.Built) continue;
-                // R2 fix: include this settlement's BUILT Housing-building bonus in its own pop
-                // cap, so population can grow into building-provided housing (mirrors a.Housing in
-                // AggregateRealm). Without this, a Housing building only enlarged the occupancy
-                // denominator → lowered income — the opposite of its purpose.
-                int cap = Settlements.Get(m.Settle, m.SettleTier).Housing + m.SumBuildingHousing();
+                // Each pool's cap: a built SETTLEMENT grows toward its tier Housing + building
+                // Housing; a non-settlement VILLAGE hex (R3) grows toward its Σ Village Housing.
+                // (A hex is one or the other — settling on a developed hex is blocked.) This lets
+                // population actually GROW INTO Village/building housing instead of just inflating
+                // the occupancy denominator (the bug that made extra housing reduce income).
+                int cap;
+                bool isCapital = false;
+                if (m.SettleState == SlotState.Built)
+                {
+                    cap = Settlements.Get(m.Settle, m.SettleTier).Housing + m.SumBuildingHousing();
+                    isCapital = m.Settle == SettleKind.Capital;
+                }
+                else if (m.SumStructureHousing() > 0)   // R3 — village hex (flat pop-limit increase)
+                {
+                    cap = m.SumStructureHousing();
+                }
+                else continue;   // not a pop-bearing hex
+
                 int pop = m.SettlePopulation;
                 if (cap <= 0)            pop = 0;
                 else if (foodDeficit)    pop -= Mathf.CeilToInt(pop * EMIGRATE);
                 else if (pop < cap)      pop  = Mathf.Min(cap, pop + Mathf.Max(1, Mathf.FloorToInt(pop * GROWTH)));
-                if (m.Settle == SettleKind.Capital) pop = Mathf.Max(MIN_CORE_POP, pop);
+                if (isCapital) pop = Mathf.Max(MIN_CORE_POP, pop);
                 pop = Mathf.Max(0, pop);
                 m.SetSettlePopulation(pop);
                 total += pop;
