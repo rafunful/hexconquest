@@ -11,12 +11,17 @@ public enum ShoreType : byte { None = 0, Sandy, Rocky, BlackSand }
 
 /// <summary>R2 — one internal building inside a built settlement shell (see BuildingCatalog).
 /// Lives in HexTile.Buildings; only meaningful while the shell SettleState == Built.</summary>
-public class SettlementBuilding
+public class SettlementBuilding : IBuildingView
 {
     public BuildingKind Kind;
     public int          Level;
     public SlotState    State;          // UnderConstruction → Built
     public float        TimeRemaining;  // construction countdown (seconds)
+
+    // ── IBuildingView (render-free seam for RealmSim) ──
+    BuildingKind IBuildingView.Kind  => Kind;
+    int          IBuildingView.Level => Level;
+    SlotState    IBuildingView.State => State;
 }
 
 /// <summary>R3 — one structure on an inner small-hex PLOT of an OWNED, passable, NON-settlement
@@ -36,8 +41,15 @@ public class SmallHexStructure
 /// SetType() (re-)builds the face mesh so the tile can be reclassified after construction.
 /// </summary>
 [RequireComponent(typeof(MeshFilter), typeof(MeshRenderer), typeof(MeshCollider))]
-public class HexTile : MonoBehaviour
+public class HexTile : MonoBehaviour, IRealmTile
 {
+    // ── IRealmTile (render-free seam for RealmSim) — return-type-adapting members.
+    // Everything else (Settle, SettleTier, SettleState, HasSettlement, SettlePopulation,
+    // SetSettlePopulation, SettleStarving, IsOwned, BuildingCount, BuiltStructureCount,
+    // SumStructure*, SumBuildingHousing) already satisfies the interface implicitly.
+    IReadOnlyList<IBuildingView> IRealmTile.Buildings => Buildings;
+    IBuildingView IRealmTile.GetBuilding(BuildingKind kind) => GetBuilding(kind);
+
     // ── Public state ──────────────────────────────────────────────────────────
     public int           Index         { get; private set; }
     public List<HexTile> Neighbors     { get; private set; } = new List<HexTile>();
@@ -120,8 +132,10 @@ public class HexTile : MonoBehaviour
     /// <summary>Count of buildings (built + under-construction) — gated against BuildingSlotCap.</summary>
     public int BuildingCount => _buildings?.Count ?? 0;
 
-    /// <summary>R2 — building slots grow with the shell tier (gives ShellTier purpose).</summary>
-    public int BuildingSlotCap => 2 + SettleTier;
+    /// <summary>feature 4: the settlement building-slot cap is REMOVED — a settlement may hold any
+    /// number of buildings. Kept as a symbol (UIManager reads it) but now effectively unlimited;
+    /// enforcement was dropped in GameManager.CanBuildBuilding.</summary>
+    public int BuildingSlotCap => int.MaxValue;
 
     /// <summary>Σ DefenceBonus of BUILT buildings here. Caller skips starving hexes (B1).</summary>
     public float SumBuildingDefence()
@@ -897,18 +911,25 @@ public class HexTile : MonoBehaviour
             _settleVisual.AddComponent<BuildingConstructionFX>().InitSettlement(this);
     }
 
-    /// <summary>Finish construction/upgrade: bump to the target tier and rebuild the final mesh.</summary>
-    public void SetSettlementBuilt(int finalTier)
+    /// <summary>Finish construction/upgrade: bump to the target tier and rebuild the final mesh.
+    /// Legacy entry (SetCastle's instant path) — infers new vs upgrade from the current pool.</summary>
+    public void SetSettlementBuilt(int finalTier) =>
+        SetSettlementBuilt(finalTier, isNewSettlement: SettlePopulation <= 0);
+
+    /// <summary>feature 7: seed StartPop ONLY for a brand-NEW settlement; a tier UPGRADE PRESERVES
+    /// the current SettlePopulation. The new-vs-upgrade decision is now EXPLICIT (the old
+    /// `SettlePopulation > 0` proxy could mis-fire and zero/reset a settlement's populace on
+    /// upgrade — covers Capital, Town and Keep).</summary>
+    public void SetSettlementBuilt(int finalTier, bool isNewSettlement)
     {
         if (Settle == SettleKind.None) { SettleState = SlotState.Empty; return; }
-        bool wasBuilt       = SettlePopulation > 0;   // an upgrade keeps its grown population
         SettleTier          = Mathf.Clamp(finalTier, 1, Settlements.MAX_TIER);
         SettleState         = SlotState.Built;
         SettleTimeRemaining = 0f;
         if (Settle == SettleKind.Capital) HasCastle = true;
         // R1/R4 — a freshly built settlement seeds its starting populace (R4 rescale: capital 10k,
         // town/keep 5k; grows toward the tier Housing cap). Upgrades keep their grown population.
-        if (!wasBuilt) SettlePopulation = Settlements.StartPop(Settle);
+        if (isNewSettlement) SettlePopulation = Settlements.StartPop(Settle);
         SpawnSettlementVisual(construction: false);
     }
 

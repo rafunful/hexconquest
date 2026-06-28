@@ -63,7 +63,10 @@ public class HexManageController : MonoBehaviour
 
     // Right-side management menu + its rows (for affordability refresh).
     private GameObject _menuPanel;
-    private readonly List<MenuRow> _rows = new List<MenuRow>();
+    private GameObject _menuContent;   // scroll content holding the collapsible groups
+    private readonly List<MenuRow> _rows   = new List<MenuRow>();   // Build group rows
+    private readonly List<UpRow>   _upRows = new List<UpRow>();     // Upgrade group rows
+    private readonly Dictionary<string,bool> _menuCollapse = new Dictionary<string,bool>(); // group key → collapsed
 
     // Placement hint bar (shown only while placing).
     private GameObject _placingBar;
@@ -85,12 +88,20 @@ public class HexManageController : MonoBehaviour
         public Image  Card;
     }
 
+    sealed class UpRow
+    {
+        public int    Slot;
+        public Button Btn;
+        public Text   CostTxt;
+    }
+
     // ── StructureKind → BuildingType art map (§ STEP 3 mapping) ───────────────────
     static BuildingType ArtType(StructureKind k) => k switch
     {
         StructureKind.Farm       => BuildingType.Farm,
         StructureKind.Lumberyard => BuildingType.Lumberyard,
         StructureKind.Mine       => BuildingType.Mine,
+        StructureKind.Quarry     => BuildingType.Mine,   // R6 — reuse the Mine art/icon for the Quarry
         StructureKind.MagicTower => BuildingType.MageTower,
         StructureKind.Village    => BuildingType.Village,
         _                        => BuildingType.None,
@@ -151,8 +162,8 @@ public class HexManageController : MonoBehaviour
         _separators.Clear();
         _sepMats.Clear();
         if (_canvasGO != null) { Destroy(_canvasGO); _canvasGO = null; }
-        _rows.Clear();
-        _menuPanel = null; _placingBar = null; _infoPopup = null; _infoSlot = -1;
+        _rows.Clear(); _upRows.Clear(); _menuCollapse.Clear();
+        _menuPanel = null; _menuContent = null; _placingBar = null; _infoPopup = null; _infoSlot = -1;
         _progressFill = null; _progressTxt = null;
         _mode = Mode.Browsing; _placingKind = StructureKind.None;
         _hex = null;
@@ -217,7 +228,7 @@ public class HexManageController : MonoBehaviour
     {
         if (hex != _hex) return;
         UpdatePlotVisuals();
-        RefreshMenu();
+        RebuildMenuBody();   // built/removed structures change which Upgrade rows exist
         if (_infoPopup != null && _infoSlot >= 0) ShowInfo(_infoSlot);   // rebuild open popup
     }
 
@@ -438,74 +449,174 @@ public class HexManageController : MonoBehaviour
 
     // ── Right-side parchment MANAGEMENT MENU (§1.4 / §1.5) ────────────────────────
 
+    const float MENU_HEAD = 50f;
+    const float MENU_BOTPAD = 12f;
+
     void BuildMenuPanel()
     {
-        var kinds = StructureCatalog.AllBuildableKinds;
-        const float rowH = 70f, pad = 12f, head = 50f;
-        float h = head + pad + kinds.Count * (rowH + 8f) + pad;
-
         _menuPanel = MkPanel(_canvasGO, "ManageMenu", new Vector2(1,0.5f), new Vector2(1,0.5f),
-            new Vector2(1,0.5f), new Vector2(-18f,0f), new Vector2(360f, h),
+            new Vector2(1,0.5f), new Vector2(-18f,0f), new Vector2(360f, 400f),
             new Color(0.86f,0.78f,0.62f,0.97f));                       // parchment
         AddOutline(_menuPanel, new Color(0.30f,0.20f,0.10f,0.85f));    // dark leather
 
-        MkLabel(MkRow(_menuPanel, -10f, head - 8f), "MANAGEMENT", 22, FontStyle.Bold,
+        // Fixed header (stays put above the scroll area).
+        MkLabel(MkRow(_menuPanel, -10f, MENU_HEAD - 8f), "MANAGEMENT", 22, FontStyle.Bold,
                 TextAnchor.MiddleLeft, new Color(0.22f,0.15f,0.07f));
 
-        float y = -(head + pad);
-        for (int k = 0; k < kinds.Count; k++)
+        // Scrollable body (collapsible Build / Upgrade groups).
+        _menuContent = MkScroll(_menuPanel, MENU_HEAD + 4f, MENU_BOTPAD, 10f);
+        RebuildMenuBody();
+    }
+
+    /// <summary>
+    /// (Re)builds the menu body: a collapsible "Build" group (one row per buildable StructureKind)
+    /// and, when the hex has built structures, a collapsible "Upgrade" group (one row per upgradable
+    /// plot). Clamps the panel height to fit the screen; overflow scrolls.
+    /// </summary>
+    void RebuildMenuBody()
+    {
+        if (_menuContent == null || _hex == null) return;
+        var children = new List<Transform>();
+        foreach (Transform ch in _menuContent.transform) children.Add(ch);
+        foreach (var ch in children) Destroy(ch.gameObject);
+        _rows.Clear(); _upRows.Clear();
+
+        const float rowH = 70f, gap = 8f;
+        float y = -8f;
+
+        // ── Build group ──
+        y = AddMenuGroupHeader("build", "Build", y, out bool expBuild);
+        if (expBuild)
         {
-            var kind = kinds[k];
-            var d    = StructureCatalog.Get(kind, 1);
-
-            // Row card
-            var card = MkPanel(_menuPanel, "Row", new Vector2(0,1), new Vector2(1,1), new Vector2(0.5f,1f),
-                new Vector2(0, y), new Vector2(-20f, rowH), new Color(0.92f,0.85f,0.70f,0.95f));
-
-            // Icon (REUSE BuildingArt.GetIcon — swappable procedural building emblem)
-            var icon = new GameObject("Icon");
-            icon.transform.SetParent(card.transform, false);
-            var irt = icon.AddComponent<RectTransform>();
-            irt.anchorMin = new Vector2(0,0.5f); irt.anchorMax = new Vector2(0,0.5f); irt.pivot = new Vector2(0,0.5f);
-            irt.anchoredPosition = new Vector2(10f, 0f); irt.sizeDelta = new Vector2(48f,48f);
-            var iimg = icon.AddComponent<Image>();
-            iimg.sprite = BuildingArt.GetIcon(ArtType(kind));
-            iimg.preserveAspect = true;
-
-            // Name + short tag
-            var name = MkLabel(card, $"{d.DisplayName}", 17, FontStyle.Bold, TextAnchor.UpperLeft,
-                               new Color(0.20f,0.14f,0.07f));
-            name.rectTransform.offsetMin = new Vector2(66f, 34f);
-            name.rectTransform.offsetMax = new Vector2(-96f, -6f);
-            var tag = MkLabel(card, d.ShortTag, 12, FontStyle.Normal, TextAnchor.UpperLeft,
-                              new Color(0.34f,0.26f,0.16f));
-            tag.rectTransform.offsetMin = new Vector2(66f, 16f);
-            tag.rectTransform.offsetMax = new Vector2(-96f, -32f);
-
-            // Cost + build time
-            var cost = MkLabel(card, "", 12, FontStyle.Bold, TextAnchor.LowerLeft, new Color(0.30f,0.22f,0.12f));
-            cost.rectTransform.offsetMin = new Vector2(66f, 4f);
-            cost.rectTransform.offsetMax = new Vector2(-96f, -50f);
-
-            // Green Build button
-            var b = MkButton(card, "BUILD", 15,
-                new Vector2(1,0.5f), new Vector2(1,0.5f), new Vector2(1,0.5f),
-                new Vector2(-8f,0f), new Vector2(78f,50f), new Color(0.22f,0.46f,0.22f));
-            var bk = kind;
-            b.GetComponent<Button>().onClick.AddListener(() => EnterPlacement(bk));
-
-            _rows.Add(new MenuRow { Kind = kind, BuildBtn = b.GetComponent<Button>(),
-                                    BuildLbl = b.transform.GetChild(0).GetComponent<Text>(),
-                                    CostTxt = cost, Card = card.GetComponent<Image>() });
-            y -= (rowH + 8f);
+            var kinds = StructureCatalog.AllBuildableKinds;
+            for (int k = 0; k < kinds.Count; k++) { y = AddBuildRow(kinds[k], y, rowH); y -= gap; }
         }
+
+        // ── Upgrade group (existing built structures that can level up) ──
+        var ups = new List<int>();
+        for (int i = 0; i < HexTile.SLOT_COUNT; i++)
+        {
+            var s = _hex.GetSlot(i);
+            if (s != null && s.State == SlotState.Built && s.Level < StructureCatalog.MaxLevel(s.Kind))
+                ups.Add(i);
+        }
+        if (ups.Count > 0)
+        {
+            y = AddMenuGroupHeader("upgrade", "Upgrade", y, out bool expUp);
+            if (expUp)
+                foreach (int slot in ups) { y = AddUpgradeRow(slot, y, rowH); y -= gap; }
+        }
+
+        // Size content + clamp panel to fit the screen (constant-pixel canvas → use Screen.height).
+        float contentH = -y + 8f;
+        _menuContent.GetComponent<RectTransform>().sizeDelta = new Vector2(0f, Mathf.Max(contentH, 10f));
+
+        float maxViewport = Mathf.Max(180f, Screen.height - 160f) - MENU_HEAD - MENU_BOTPAD;
+        float viewportH   = Mathf.Clamp(contentH, 80f, maxViewport);
+        _menuPanel.GetComponent<RectTransform>().sizeDelta =
+            new Vector2(360f, MENU_HEAD + viewportH + MENU_BOTPAD);
+
+        RefreshMenu();
+    }
+
+    float AddMenuGroupHeader(string key, string title, float y, out bool expanded)
+    {
+        bool collapsed = _menuCollapse.TryGetValue(key, out var v) && v;
+        expanded = !collapsed;
+        string caret = collapsed ? "▶" : "▼";
+        var go = MkButton(_menuContent, $"{caret}  {title}", 17,
+            new Vector2(0,1), new Vector2(1,1), new Vector2(0.5f,1f),
+            new Vector2(0, y), new Vector2(-8f, 32f), new Color(0.34f,0.24f,0.13f));
+        var lbl = go.transform.GetChild(0).GetComponent<Text>();
+        lbl.alignment = TextAnchor.MiddleLeft; lbl.color = new Color(0.96f,0.91f,0.78f);
+        string k = key; bool was = collapsed;
+        go.GetComponent<Button>().onClick.AddListener(() => { _menuCollapse[k] = !was; RebuildMenuBody(); });
+        return y - 38f;
+    }
+
+    float AddBuildRow(StructureKind kind, float y, float rowH)
+    {
+        var d = StructureCatalog.Get(kind, 1);
+
+        var card = MkPanel(_menuContent, "Row", new Vector2(0,1), new Vector2(1,1), new Vector2(0.5f,1f),
+            new Vector2(0, y), new Vector2(-8f, rowH), new Color(0.92f,0.85f,0.70f,0.95f));
+
+        var icon = new GameObject("Icon");
+        icon.transform.SetParent(card.transform, false);
+        var irt = icon.AddComponent<RectTransform>();
+        irt.anchorMin = new Vector2(0,0.5f); irt.anchorMax = new Vector2(0,0.5f); irt.pivot = new Vector2(0,0.5f);
+        irt.anchoredPosition = new Vector2(10f, 0f); irt.sizeDelta = new Vector2(48f,48f);
+        var iimg = icon.AddComponent<Image>();
+        iimg.sprite = BuildingArt.GetIcon(ArtType(kind));
+        iimg.preserveAspect = true;
+
+        var name = MkLabel(card, $"{d.DisplayName}", 17, FontStyle.Bold, TextAnchor.UpperLeft,
+                           new Color(0.20f,0.14f,0.07f));
+        name.rectTransform.offsetMin = new Vector2(66f, 34f);
+        name.rectTransform.offsetMax = new Vector2(-96f, -6f);
+        var tag = MkLabel(card, d.ShortTag, 12, FontStyle.Normal, TextAnchor.UpperLeft,
+                          new Color(0.34f,0.26f,0.16f));
+        tag.rectTransform.offsetMin = new Vector2(66f, 16f);
+        tag.rectTransform.offsetMax = new Vector2(-96f, -32f);
+
+        var cost = MkLabel(card, "", 12, FontStyle.Bold, TextAnchor.LowerLeft, new Color(0.30f,0.22f,0.12f));
+        cost.rectTransform.offsetMin = new Vector2(66f, 4f);
+        cost.rectTransform.offsetMax = new Vector2(-96f, -50f);
+
+        var b = MkButton(card, "BUILD", 15,
+            new Vector2(1,0.5f), new Vector2(1,0.5f), new Vector2(1,0.5f),
+            new Vector2(-8f,0f), new Vector2(78f,50f), new Color(0.22f,0.46f,0.22f));
+        var bk = kind;
+        b.GetComponent<Button>().onClick.AddListener(() => EnterPlacement(bk));
+
+        _rows.Add(new MenuRow { Kind = kind, BuildBtn = b.GetComponent<Button>(),
+                                BuildLbl = b.transform.GetChild(0).GetComponent<Text>(),
+                                CostTxt = cost, Card = card.GetComponent<Image>() });
+        return y - rowH;
+    }
+
+    float AddUpgradeRow(int slot, float y, float rowH)
+    {
+        var s = _hex.GetSlot(slot);
+        var d = StructureCatalog.Get(s.Kind, s.Level);
+
+        var card = MkPanel(_menuContent, "UpRow", new Vector2(0,1), new Vector2(1,1), new Vector2(0.5f,1f),
+            new Vector2(0, y), new Vector2(-8f, rowH), new Color(0.90f,0.83f,0.68f,0.95f));
+
+        var icon = new GameObject("Icon");
+        icon.transform.SetParent(card.transform, false);
+        var irt = icon.AddComponent<RectTransform>();
+        irt.anchorMin = new Vector2(0,0.5f); irt.anchorMax = new Vector2(0,0.5f); irt.pivot = new Vector2(0,0.5f);
+        irt.anchoredPosition = new Vector2(10f, 0f); irt.sizeDelta = new Vector2(48f,48f);
+        var iimg = icon.AddComponent<Image>();
+        iimg.sprite = BuildingArt.GetIcon(ArtType(s.Kind));
+        iimg.preserveAspect = true;
+
+        var name = MkLabel(card, $"{d.DisplayName}  L{s.Level}", 16, FontStyle.Bold, TextAnchor.UpperLeft,
+                           new Color(0.20f,0.14f,0.07f));
+        name.rectTransform.offsetMin = new Vector2(66f, 34f);
+        name.rectTransform.offsetMax = new Vector2(-96f, -6f);
+
+        var cost = MkLabel(card, "", 12, FontStyle.Bold, TextAnchor.LowerLeft, new Color(0.30f,0.22f,0.12f));
+        cost.rectTransform.offsetMin = new Vector2(66f, 6f);
+        cost.rectTransform.offsetMax = new Vector2(-96f, -34f);
+
+        var b = MkButton(card, "UPGRADE", 14,
+            new Vector2(1,0.5f), new Vector2(1,0.5f), new Vector2(1,0.5f),
+            new Vector2(-8f,0f), new Vector2(82f,50f), new Color(0.22f,0.46f,0.26f));
+        int sl = slot;
+        b.GetComponent<Button>().onClick.AddListener(() => GameManager.Instance?.StartUpgradeStructure(_hex, sl));
+
+        _upRows.Add(new UpRow { Slot = slot, Btn = b.GetComponent<Button>(), CostTxt = cost });
+        return y - rowH;
     }
 
     void RefreshMenu()
     {
-        if (_rows.Count == 0 || _hex == null) return;
+        if (_hex == null) return;
         var gm = GameManager.Instance;
         int free = FirstFreePlot();
+
         foreach (var r in _rows)
         {
             var d       = StructureCatalog.Get(r.Kind, 1);
@@ -527,9 +638,44 @@ public class HexManageController : MonoBehaviour
                 r.CostTxt.text  = $"{CostStr(d)}   • {Mathf.RoundToInt(d.BuildSeconds)}s";
                 r.CostTxt.color = afford || !hasFree ? new Color(0.30f,0.22f,0.12f) : new Color(0.72f,0.18f,0.12f);
             }
-            // Desaturate disallowed rows
             r.Card.color = biomeOk ? new Color(0.92f,0.85f,0.70f,0.95f) : new Color(0.78f,0.74f,0.68f,0.92f);
         }
+
+        foreach (var u in _upRows)
+        {
+            var s = _hex.GetSlot(u.Slot);
+            if (s == null) continue;
+            var next   = StructureCatalog.Get(s.Kind, s.Level + 1);
+            bool canUp = gm != null && gm.CanUpgradeStructure(_hex, u.Slot);
+            u.Btn.interactable = canUp;
+            u.CostTxt.text  = $"→ L{s.Level + 1}   {CostStr(next)}";
+            u.CostTxt.color = canUp ? new Color(0.30f,0.22f,0.12f) : new Color(0.72f,0.18f,0.12f);
+        }
+    }
+
+    // Vertical ScrollRect inside `panel`, below `topInset` px; returns the Content GameObject.
+    GameObject MkScroll(GameObject panel, float topInset, float botInset, float sidePad)
+    {
+        var vpGO = new GameObject("Viewport");
+        vpGO.transform.SetParent(panel.transform, false);
+        var vp = vpGO.AddComponent<RectTransform>();
+        vp.anchorMin = new Vector2(0,0); vp.anchorMax = new Vector2(1,1); vp.pivot = new Vector2(0.5f,1f);
+        vp.offsetMin = new Vector2(sidePad, botInset);
+        vp.offsetMax = new Vector2(-sidePad, -topInset);
+        vpGO.AddComponent<RectMask2D>();
+
+        var cGO = new GameObject("Content");
+        cGO.transform.SetParent(vpGO.transform, false);
+        var c = cGO.AddComponent<RectTransform>();
+        c.anchorMin = new Vector2(0,1); c.anchorMax = new Vector2(1,1); c.pivot = new Vector2(0.5f,1f);
+        c.anchoredPosition = Vector2.zero; c.sizeDelta = new Vector2(0, 10f);
+
+        var sr = panel.AddComponent<ScrollRect>();
+        sr.viewport = vp; sr.content = c;
+        sr.horizontal = false; sr.vertical = true;
+        sr.movementType = ScrollRect.MovementType.Clamped;
+        sr.scrollSensitivity = 30f;
+        return cGO;
     }
 
     // ── Placement hint bar (§1.7) ─────────────────────────────────────────────────
@@ -675,11 +821,11 @@ public class HexManageController : MonoBehaviour
     static string CostStr(StructureLevelDef d)
     {
         var parts = new List<string>();
-        if (d.CostFood  > 0) parts.Add($"{d.CostFood}F");
-        if (d.CostWood  > 0) parts.Add($"{d.CostWood}W");
-        if (d.CostStone > 0) parts.Add($"{d.CostStone}S");
-        if (d.CostGold  > 0) parts.Add($"{d.CostGold}G");
-        if (d.CostMana  > 0) parts.Add($"{d.CostMana}M");
+        if (d.CostFood  > 0) parts.Add($"{UINum.Fmt(d.CostFood)}F");
+        if (d.CostWood  > 0) parts.Add($"{UINum.Fmt(d.CostWood)}W");
+        if (d.CostStone > 0) parts.Add($"{UINum.Fmt(d.CostStone)}S");
+        if (d.CostGold  > 0) parts.Add($"{UINum.Fmt(d.CostGold)}G");
+        if (d.CostMana  > 0) parts.Add($"{UINum.Fmt(d.CostMana)}M");
         return parts.Count == 0 ? "free" : string.Join(" ", parts);
     }
 

@@ -250,9 +250,15 @@ public class TerritoryInspector : MonoBehaviour
         bool hasGarrison = !owned && group.Garrison.Exists(u => u.IsAlive);
         if (hasGarrison)
         {
-            int sw = group.Garrison.FindAll(u => u.IsAlive && u.Type == UnitData.UnitType.Swordsman).Count;
-            int ar = group.Garrison.FindAll(u => u.IsAlive && u.Type == UnitData.UnitType.Archer).Count;
-            UILabel(font, $"Garrison:  {sw} Swordsmen  |  {ar} Archers",
+            // R5 — sum garrison MEN per type (regiment headcount), not entry count.
+            int sw = 0, ar = 0;
+            foreach (var u in group.Garrison)
+            {
+                if (!u.IsAlive) continue;
+                if (u.Type == UnitData.UnitType.Swordsman) sw += u.Men;
+                else if (u.Type == UnitData.UnitType.Archer) ar += u.Men;
+            }
+            UILabel(font, $"Garrison:  {UINum.Fmt(sw)} Swordsmen  |  {UINum.Fmt(ar)} Archers",
                 new Vector2(0.5f,1f), new Vector2(0.5f,1f),
                 new Vector2(0f,-40f), new Vector2(700f,24f),
                 17, FontStyle.Normal, new Color(1f,0.82f,0.82f));

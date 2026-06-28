@@ -121,11 +121,10 @@ public static class BuildingCatalog
         B(BuildingKind.RoyalPalace,1,"Royal Palace","+3 gold +4 house","Seat of the crown; draws coin and courtiers.",
           0,80,80,40,0, 20f,  3,0,0,4,0, 0f, false,0f),
 
-        // RoyalBarracks (ArmyCap; recruit) — maxL2
-        B(BuildingKind.RoyalBarracks,1,"Royal Barracks","+3 army cap","The royal host's quarters. (recruitment in a later update)",
-          0,80,100,30,0, 22f,  0,0,0,0,3, 0f, true,0f),
-        B(BuildingKind.RoyalBarracks,2,"Royal Barracks","+5 army cap","A standing army's grand garrison.",
-          0,150,200,80,0, 36f,  0,0,0,0,5, 0f, true,0f),
+        // RoyalBarracks — the CAPITAL's renamed Barracks (feature 5): functionally IDENTICAL to
+        // the universal Barracks (same cost / +1 army cap / recruit, maxL1) — differs only in name.
+        B(BuildingKind.RoyalBarracks,1,"Royal Barracks","+1 army cap","The royal host's quarters. (recruitment in a later update)",
+          0,40,40,20,0, 16f,  0,0,0,0,1, 0f, true,0f),
 
         // GrandArena (Gold) — maxL1
         B(BuildingKind.GrandArena,1,"Grand Arena","+4 gold/t","Games and spectacle fill the treasury.",
@@ -174,7 +173,9 @@ public static class BuildingCatalog
         {
             Kind = kind, Level = (byte)level, DisplayName = name, ShortTag = tag, Description = desc,
             CostFood = cf, CostWood = cw, CostStone = cs, CostGold = cg, CostMana = cm,
-            BuildSeconds = secs,
+            // feature 3: a NEW build (level 1) takes 3s; an UPGRADE (level ≥2) takes 5s.
+            // (The per-row `secs` literals are now ignored — kept to avoid churning every row.)
+            BuildSeconds = level <= 1 ? 3f : 5f,
             GoldPerTick = gold, FoodPerTick = food, ManaPerTick = mana,
             HousingBonus = housing, ArmyCapBonus = armyCap, DefenceBonus = def,
             EnablesRecruit = recruit, HealRate = heal,
@@ -218,9 +219,13 @@ public static class BuildingCatalog
     static BuildingKind[] s_capitalAvailable;
     static BuildingKind[] BuildCapitalAvailable()
     {
-        var list = new BuildingKind[Universal.Length + CapitalOnly.Length];
-        System.Array.Copy(Universal, 0, list, 0, Universal.Length);
-        System.Array.Copy(CapitalOnly, 0, list, Universal.Length, CapitalOnly.Length);
+        // feature 5: the capital offers "Royal Barracks" (capital-only) IN PLACE OF the universal
+        // "Barracks" — so exclude Barracks from the capital's universal slice.
+        var uni = new List<BuildingKind>(Universal.Length);
+        foreach (var k in Universal) if (k != BuildingKind.Barracks) uni.Add(k);
+        var list = new BuildingKind[uni.Count + CapitalOnly.Length];
+        uni.CopyTo(list, 0);
+        System.Array.Copy(CapitalOnly, 0, list, uni.Count, CapitalOnly.Length);
         return list;
     }
 

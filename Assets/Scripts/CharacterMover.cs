@@ -109,6 +109,17 @@ public class CharacterMover : MonoBehaviour
     public bool IsArmyParked(int armyIdx) =>
         armyIdx >= 0 && armyIdx < ARMY_COUNT && _parked[armyIdx];
 
+    /// <summary>Shows/hides an army's ENTIRE map presence (walking sprite, parked banner, click zone,
+    /// selection disc) by toggling its root. An army with 0 men (the two empty armies that spawn at
+    /// founding, or a wiped army) renders nothing until the player trains units into it — the per-child
+    /// states (parked banner vs sprite) are preserved across hide/show. See GameManager.RefreshParked.</summary>
+    public void SetArmyVisible(int armyIdx, bool visible)
+    {
+        if (armyIdx < 0 || armyIdx >= ARMY_COUNT) return;
+        if (_armyRoots[armyIdx] != null && _armyRoots[armyIdx].activeSelf != visible)
+            _armyRoots[armyIdx].SetActive(visible);
+    }
+
     GameObject BuildBanner(GameObject root, int armyIdx)
     {
         // Far-corner offset; two armies on one hex get ~45°-split corners so flags stay
@@ -154,10 +165,15 @@ public class CharacterMover : MonoBehaviour
         return banner;
     }
 
-    public void MoveAlongPath(int armyIdx, List<HexTile> path, Action onComplete)
+    /// <summary>Base per-hex animation duration (before R5 ArmyMapSpeed scaling).</summary>
+    public float BaseSecsPerHex => _secsPerHex;
+
+    /// <summary>R5 — <paramref name="secsPerHex"/> overrides the per-hex animation duration (≤0 ⇒ default
+    /// <see cref="_secsPerHex"/>). Pathing/distance is UNCHANGED; only per-hex duration scales.</summary>
+    public void MoveAlongPath(int armyIdx, List<HexTile> path, Action onComplete, float secsPerHex = 0f)
     {
         if (_armyRoots[armyIdx] == null) { onComplete?.Invoke(); return; }
-        StartCoroutine(MoveRoutine(armyIdx, path, onComplete));
+        StartCoroutine(MoveRoutine(armyIdx, path, onComplete, secsPerHex > 0f ? secsPerHex : _secsPerHex));
     }
 
     // ── Per-army status text ──────────────────────────────────────────────────
@@ -276,8 +292,9 @@ public class CharacterMover : MonoBehaviour
     static Vector3 TileTop(HexTile tile) =>
         tile.transform.position + new Vector3(0f, 0.55f, 0f);
 
-    IEnumerator MoveRoutine(int armyIdx, List<HexTile> path, Action onComplete)
+    IEnumerator MoveRoutine(int armyIdx, List<HexTile> path, Action onComplete, float secsPerHex)
     {
+        if (secsPerHex <= 0f) secsPerHex = _secsPerHex;
         var root = _armyRoots[armyIdx];
         var anim = _animators[armyIdx];
         anim?.SetState(DirectionalSpriteAnimator.State.Walk);
@@ -292,7 +309,7 @@ public class CharacterMover : MonoBehaviour
 
             while (t < 1f)
             {
-                t += Time.deltaTime / _secsPerHex;
+                t += Time.deltaTime / secsPerHex;
                 float s = Mathf.Clamp01(t);
                 s = s * s * (3f - 2f * s); // smoothstep
                 if (root != null) root.transform.position = Vector3.Lerp(from, to, s);

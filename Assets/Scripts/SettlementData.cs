@@ -15,6 +15,9 @@ using UnityEngine;
 /// settlements SPEND Wood/Stone/Gold (one-time) and Food upkeep.
 /// (Audit fix: Stone upkeep dropped entirely — Stone was structurally under-sourced.)
 /// </summary>
+// deprecated: Mine is a land improvement (StructureKind.Mine), not a settlement.
+// The Mine value & its tier table are retained ONLY for back-compat (UIManager references the
+// symbol); no code path lets a player FOUND a Mine settlement (see GameManager.CanBuildSettlement).
 public enum SettleKind : byte { Capital = 0, Town = 1, Keep = 2, Mine = 3, None = 255 }
 
 /// <summary>One tier's full data. Blittable / serializable / netcode-friendly.</summary>
@@ -31,6 +34,8 @@ public struct SettlementTier
     public int    GoldIncome;      // -> Gold (money currency)
     public int    FoodIncome;
     public int    StoneIncome;     // -> Stone (Mine only; 0 for all other trees)
+    public int    MetalIncome;     // R6 — -> Metal (6th resource); 0 for all settlement trees today
+                                   // (Metal is produced by the Mine PLOT structure, see StructureCatalog)
     public int    Housing;         // + people cap
     public int    ArmyCapBonus;
     public int    UpkeepFood;      // Stone upkeep removed (audit B2)
@@ -89,7 +94,7 @@ public static class Settlements
             Kind = k, Tier = (byte)tier, DisplayName = name,
             CostFood = cf, CostWood = cw, CostStone = cs, CostGold = cg,
             UpgradeSeconds = secs, Footprint = (byte)foot,
-            GoldIncome = gold, FoodIncome = food, StoneIncome = 0, Housing = housing,
+            GoldIncome = gold, FoodIncome = food, StoneIncome = 0, MetalIncome = 0, Housing = housing,
             ArmyCapBonus = armyCap, UpkeepFood = upkF, DefenceBonus = def,
         };
     }
@@ -105,7 +110,7 @@ public static class Settlements
             Kind = SettleKind.Mine, Tier = (byte)tier, DisplayName = name,
             CostFood = cf, CostWood = cw, CostStone = cs, CostGold = cg,
             UpgradeSeconds = secs, Footprint = (byte)foot,
-            GoldIncome = 0, FoodIncome = 0, StoneIncome = stone, Housing = housing,
+            GoldIncome = 0, FoodIncome = 0, StoneIncome = stone, MetalIncome = 0, Housing = housing,
             ArmyCapBonus = 0, UpkeepFood = upkF, DefenceBonus = def,
         };
     }

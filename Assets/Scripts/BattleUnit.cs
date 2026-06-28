@@ -25,6 +25,12 @@ public class BattleUnit : MonoBehaviour
     public bool     IsAttacker { get; private set; }
     public bool     IsDead     { get; private set; }
 
+    // R5 — live headcount derived from the HP pool (top-down attrition). Damage falls as men die.
+    // Data.Men stays IMMUTABLE during the battle; this is the live read. At Men=1 this is 1 until HP hits 0.
+    public int LiveMen => (Data == null || Data.PerManHP <= 0f)
+        ? 0
+        : Mathf.Max(0, Mathf.CeilToInt(Data.CurrentHP / Data.PerManHP));
+
     // Hex the unit currently occupies (or is moving toward). -1 = unregistered.
     public int CurrentHexKey { get; set; } = -1;
 
@@ -62,6 +68,8 @@ public class BattleUnit : MonoBehaviour
     private GameObject _hpBarRoot;
     private GameObject _hpBarFill;
     private Material   _fillMat;
+    private TextMesh   _hpBarLabel;   // tiny "x123" men-count under the bar
+    private int        _lastShownMen = -1;
 
     // ── Shadow ────────────────────────────────────────────────────────────────
     private GameObject _shadow;
@@ -153,6 +161,19 @@ public class BattleUnit : MonoBehaviour
         Destroy(_hpBarFill.GetComponent<Collider>());
         _fillMat = MakeMat(new Color(0.15f, 0.85f, 0.20f));
         _hpBarFill.GetComponent<Renderer>().material = _fillMat;
+
+        // Tiny men-count label just below the bar (e.g. "x123"). Child of the bar
+        // root so it billboards with it. ⟨calibrate⟩ y=-0.13 below bar, z=0.03 toward cam.
+        _hpBarLabel = new GameObject("MenLabel").AddComponent<TextMesh>();
+        _hpBarLabel.transform.SetParent(_hpBarRoot.transform, false);
+        _hpBarLabel.transform.localPosition = new Vector3(0f, -0.13f, 0.03f);
+        _hpBarLabel.fontSize      = 48;
+        _hpBarLabel.characterSize = 0.035f;
+        _hpBarLabel.fontStyle     = FontStyle.Bold;
+        _hpBarLabel.anchor        = TextAnchor.MiddleCenter;
+        _hpBarLabel.color         = new Color(0.95f, 0.97f, 1f);
+
+        RefreshHPBar();   // set initial fill width, colour and men count
     }
 
     // ── Unity callbacks ───────────────────────────────────────────────────────
@@ -268,12 +289,14 @@ public class BattleUnit : MonoBehaviour
         if (IsRanged)
             StartCoroutine(FireArrow(target));
         else
-            // R4 — outgoing melee damage scaled by the RPS counter (attacker type vs target type).
-            target.TakeDamage(Data.Attack * _atkMult * UnitData.CounterMult(Data.Type, target.Data.Type));
+            // R5 — regiment melee damage = liveMen × per-man dmg × atkMult × RPS counter.
+            target.TakeDamage(LiveMen * Data.Attack * _atkMult * UnitData.CounterMult(Data.Type, target.Data.Type));
     }
 
     IEnumerator FireArrow(BattleUnit target)
     {
+        // R5 — the volley's strength = men alive when the shot is loosed (snapshot at fire time).
+        int volleyMen = LiveMen;
         var proj = GameObject.CreatePrimitive(PrimitiveType.Sphere);
         Destroy(proj.GetComponent<Collider>());
         proj.transform.position   = transform.position + Vector3.up * 0.8f;
@@ -306,9 +329,9 @@ public class BattleUnit : MonoBehaviour
 
             if (Vector3.Distance(proj.transform.position, dest) < 0.25f)
             {
-                // R4 — ranged hit also scaled by the RPS counter.
+                // R5 — ranged volley damage = volleyMen × per-man dmg × atkMult × RPS counter.
                 if (!target.IsDead)
-                    target.TakeDamage(Data.Attack * _atkMult * UnitData.CounterMult(Data.Type, target.Data.Type));
+                    target.TakeDamage(volleyMen * Data.Attack * _atkMult * UnitData.CounterMult(Data.Type, target.Data.Type));
                 break;
             }
             yield return null;
@@ -337,7 +360,9 @@ public class BattleUnit : MonoBehaviour
     public void TakeDamage(float dmg)
     {
         if (IsDead) return;
-        if (_defMult > 0f) dmg /= _defMult;   // higher defence (mult ≥ 1) → less damage taken
+        if (_defMult > 0f) dmg /= _defMult;   // building/territory defence (mult ≥ 1) → less damage taken
+        // R5 — per-man Defence mitigation, folded in alongside the territory _defMult. ⟨calibrate⟩
+        dmg *= 100f / (100f + Data.Defence);
         Data.CurrentHP = Mathf.Max(0f, Data.CurrentHP - dmg);
         RefreshHPBar();
         BattleManager.SpawnDamageNumber(transform.position + Vector3.up * 1.8f, dmg);
@@ -445,6 +470,17 @@ public class BattleUnit : MonoBehaviour
             ? Color.Lerp(new Color(0.92f, 0.72f, 0.08f), new Color(0.15f, 0.85f, 0.20f), (frac - 0.5f) * 2f)
             : Color.Lerp(new Color(0.90f, 0.10f, 0.10f), new Color(0.92f, 0.72f, 0.08f), frac * 2f);
         if (_fillMat != null) _fillMat.color = col;
+
+        // Men count — only rebuild the string when the headcount actually changes.
+        if (_hpBarLabel != null)
+        {
+            int men = LiveMen;
+            if (men != _lastShownMen)
+            {
+                _lastShownMen     = men;
+                _hpBarLabel.text  = "x" + men;
+            }
+        }
     }
 
     // ── AI helper ─────────────────────────────────────────────────────────────

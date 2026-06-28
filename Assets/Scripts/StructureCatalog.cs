@@ -21,7 +21,7 @@ using UnityEngine;
 /// </summary>
 public enum StructureKind : byte
 {
-    Farm = 0, Lumberyard, Mine, MagicTower, Village,
+    Farm = 0, Lumberyard, Mine, MagicTower, Village, Quarry,
     None = 255,
 }
 
@@ -38,6 +38,7 @@ public struct StructureLevelDef
     public float  BuildSeconds;
     // FLAT per-tick yields (NOT occupancy-scaled — extractors are worked by realm labor)
     public int    FoodPerTick, WoodPerTick, StonePerTick, ManaPerTick;
+    public int    MetalPerTick;     // R6 — Mine yields Metal (the new 6th resource); Quarry yields Stone
     public int    HousingBonus;     // -> a.Housing (raises PopCap + occupancy denominator), Village
 }
 
@@ -62,13 +63,22 @@ public static class StructureCatalog
         S(StructureKind.Lumberyard,3,"Lumberyard","+5 wood/t","Great timber works.",
           0,35,70,15,0, 30f,  0,5,0,0, 0),
 
-        // ── Mine (Stone) — maxL3 ─────────────────────────────────────────────────────
-        S(StructureKind.Mine,1,"Mine","+2 stone/t","A shaft into the rock.",
-          0,30,0,0,0, 14f,  0,0,2,0, 0),
-        S(StructureKind.Mine,2,"Mine","+3 stone/t","Deeper galleries and lifts.",
-          0,55,0,10,0, 22f,  0,0,3,0, 0),
-        S(StructureKind.Mine,3,"Mine","+5 stone/t","A sprawling quarry-works.",
-          0,95,0,25,0, 32f,  0,0,5,0, 0),
+        // ── Mine (Metal) — maxL3 ─────────────────────────────────────────────────────
+        // R6: the Mine now yields METAL (the 6th resource), not Stone. (Stone comes from the Quarry.)
+        S(StructureKind.Mine,1,"Mine","+2 metal/t","A shaft sunk for ore.",
+          0,30,0,0,0, 14f,  0,0,0,0, 0, 2),
+        S(StructureKind.Mine,2,"Mine","+3 metal/t","Deeper galleries and lifts.",
+          0,55,0,10,0, 22f,  0,0,0,0, 0, 3),
+        S(StructureKind.Mine,3,"Mine","+5 metal/t","A sprawling ore-works.",
+          0,95,0,25,0, 32f,  0,0,0,0, 0, 5),
+
+        // ── Quarry (Stone) — maxL3 ⟨calibrate⟩ ────────────────────────────────────────
+        S(StructureKind.Quarry,1,"Quarry","+2 stone/t","Cutters split the bedrock.",
+          0,25,0,0,0, 14f,  0,0,2,0, 0),
+        S(StructureKind.Quarry,2,"Quarry","+3 stone/t","Deeper benches and cranes.",
+          0,50,0,10,0, 22f,  0,0,3,0, 0),
+        S(StructureKind.Quarry,3,"Quarry","+5 stone/t","A vast open quarry.",
+          0,90,0,25,0, 32f,  0,0,5,0, 0),
 
         // ── MagicTower (Mana) — maxL3 ────────────────────────────────────────────────
         S(StructureKind.MagicTower,1,"Magic Tower","+1 mana/t","A spire drawing raw mana.",
@@ -99,7 +109,7 @@ public static class StructureCatalog
     // Display order for the build chooser (all kinds, off-biome shown disabled).
     static readonly StructureKind[] AllKinds =
     {
-        StructureKind.Farm, StructureKind.Lumberyard, StructureKind.Mine,
+        StructureKind.Farm, StructureKind.Lumberyard, StructureKind.Mine, StructureKind.Quarry,
         StructureKind.MagicTower, StructureKind.Village,
     };
 
@@ -117,17 +127,21 @@ public static class StructureCatalog
     }
 
     // Verbose positional factory, mirroring BuildingCatalog.B() — explicit rows, no churn.
+    // `metal` is a trailing OPTIONAL arg (default 0) so only the Mine rows specify it — every other
+    // row stays unchanged (no churn). Mine passes its yield here; Quarry/others leave it 0.
     static StructureLevelDef S(StructureKind kind, int level, string name, string tag, string desc,
                                int cf, int cw, int cs, int cg, int cm, float secs,
-                               int food, int wood, int stone, int mana, int housing)
+                               int food, int wood, int stone, int mana, int housing, int metal = 0)
     {
         return new StructureLevelDef
         {
             Kind = kind, Level = (byte)level, DisplayName = name, ShortTag = tag, Description = desc,
             CostFood = cf, CostWood = cw, CostStone = cs, CostGold = cg, CostMana = cm,
-            BuildSeconds = secs,
+            // feature 3: a NEW build (level 1) takes 3s; an UPGRADE (level ≥2) takes 5s.
+            // (The per-row `secs` literals are now ignored — kept to avoid churning every row.)
+            BuildSeconds = level <= 1 ? 3f : 5f,
             FoodPerTick = food, WoodPerTick = wood, StonePerTick = stone, ManaPerTick = mana,
-            HousingBonus = housing,
+            MetalPerTick = metal, HousingBonus = housing,
         };
     }
 
@@ -168,6 +182,9 @@ public static class StructureCatalog
                 return biome == BiomeType.Forest || biome == BiomeType.Plains;
             case StructureKind.Mine:
                 return biome == BiomeType.Hills || biome == BiomeType.Mountain || isMountain;
+            case StructureKind.Quarry:
+                // R6 — Stone source: Quarry on Hills/Plains (Mine stays Hills/Mountain for Metal).
+                return biome == BiomeType.Hills || biome == BiomeType.Plains;
             case StructureKind.MagicTower:
                 return biome != BiomeType.None;                       // any passable land
             case StructureKind.Village:
@@ -185,6 +202,7 @@ public static class StructureCatalog
             case StructureKind.Farm:       return "Needs Plains or Oasis";
             case StructureKind.Lumberyard: return "Needs Forest or Plains";
             case StructureKind.Mine:       return "Needs Hills or Mountain";
+            case StructureKind.Quarry:     return "Needs Hills or Plains";
             case StructureKind.MagicTower: return "Needs passable land";
             case StructureKind.Village:    return "Not on mountains";
             default:                       return "Unavailable here";

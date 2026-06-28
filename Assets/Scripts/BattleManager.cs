@@ -1065,12 +1065,12 @@ public class BattleManager : MonoBehaviour
 
     void RefreshInfo()
     {
-        // R4 — counts split melee vs ranged (covers all 6 unit types).
+        // R5 — counts split melee vs ranged, summing live MEN (regiment headcount), not entries.
         int aS=0,aA=0,dS=0,dA=0;
         foreach (var u in _attackers) if (u!=null&&!u.IsDead)
-            { if (IsRangedType(u.Data.Type)) aA++; else aS++; }
+            { if (IsRangedType(u.Data.Type)) aA+=u.LiveMen; else aS+=u.LiveMen; }
         foreach (var u in _defenders) if (u!=null&&!u.IsDead)
-            { if (IsRangedType(u.Data.Type)) dA++; else dS++; }
+            { if (IsRangedType(u.Data.Type)) dA+=u.LiveMen; else dS+=u.LiveMen; }
         if (_atkInfo) _atkInfo.text = $"Melee: {aS}   Ranged: {aA}";
         if (_defInfo) _defInfo.text = $"Melee: {dS}   Ranged: {dA}";
     }

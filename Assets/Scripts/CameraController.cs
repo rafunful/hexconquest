@@ -98,6 +98,10 @@ public class CameraController : MonoBehaviour
 
     void MouseZoom()
     {
+        // Block map zoom when the cursor is over a UI element (Mac scroll-wheel testing) so scrolling
+        // a panel doesn't also dolly the world camera. Mobile pinch (TouchInput) is unaffected.
+        if (UnityEngine.EventSystems.EventSystem.current != null &&
+            UnityEngine.EventSystems.EventSystem.current.IsPointerOverGameObject()) return;
         float s = Input.GetAxis("Mouse ScrollWheel");
         if (Mathf.Abs(s) > 0.001f)
             Zoom(-s * _zoomStep);

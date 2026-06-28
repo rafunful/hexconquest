@@ -57,6 +57,10 @@ public class TerritoryGroup : MonoBehaviour
     private GameObject   _sidesRoot;
     private LineRenderer _borderLine;
     private LineRenderer _selLine;
+    private LineRenderer _highlightLine;   // feature 8 — light-blue accent RIM (hover/click)
+    private GameObject   _highlightFillGO; // feature 8 — filled translucent region overlay
+    private Material     _highlightFillMat;// per-instance fill material (alpha pulsed)
+    private HighlightPulse _highlightPulse;// subtle breathing on the active group
     private LineRenderer _encircledLine;
     private GameObject   _tentGO;
 
@@ -102,12 +106,15 @@ public class TerritoryGroup : MonoBehaviour
             HasBeast  = true;
         }
 
-        // Generate garrison — slightly stronger than the player's starting army
-        var rng3     = new System.Random(index * 3331);
-        int swords   = rng3.Next(2, 5);   // 2–4 swordsmen
-        int archers  = rng3.Next(1, 4);   // 1–3 archers
-        for (int i = 0; i < swords;  i++) Garrison.Add(new UnitData(UnitData.UnitType.Swordsman, 1.3f));
-        for (int i = 0; i < archers; i++) Garrison.Add(new UnitData(UnitData.UnitType.Archer,    1.3f));
+        // R5 — garrison is now men-SIZED regiments (≤5 slots), scaled by territory size, keeping the
+        // 1.3× hpMult (slightly tougher than the player's). ⟨calibrate base garrison men⟩.
+        var rng3    = new System.Random(index * 3331);
+        int tier    = Mathf.Clamp(members != null ? members.Count : 1, 1, 12);   // bigger region ⇒ bigger garrison
+        int baseMen = 4 + tier + rng3.Next(0, 6);            // ⟨calibrate⟩ total garrison men
+        int swMen   = Mathf.Max(1, Mathf.RoundToInt(baseMen * 0.6f));   // ~60% melee
+        int arMen   = Mathf.Max(1, baseMen - swMen);                    // remainder ranged
+        Garrison.Add(new UnitData(UnitData.UnitType.Swordsman, 1.3f, swMen));
+        Garrison.Add(new UnitData(UnitData.UnitType.Archer,    1.3f, arMen));
     }
 
     // ── Visual builders ───────────────────────────────────────────────────────
@@ -368,6 +375,139 @@ public class TerritoryGroup : MonoBehaviour
             _selLine.SetPosition(i, new Vector3(Outline[i].x, TopYAt(Outline[i]) + 0.12f, Outline[i].z));
     }
 
+    // ── Region highlight (feature 8 — filled overlay + accent rim + pulse) ──────
+
+    /// <summary>"This is the region" highlight (research Approach A): a filled translucent BLUE
+    /// overlay that rides per-tile elevation + a brighter perimeter accent rim + a subtle breathing
+    /// pulse. Distinct from the yellow selection and the red/grey ownership borders. Driven by
+    /// GameManager hover/click input. Both layers are built lazily once and toggled active.
+    /// <paramref name="sticky"/> = a committed click (stronger fill/rim) vs a transient hover preview.</summary>
+    public void SetHighlighted(bool on, bool sticky = false)
+    {
+        if (on)
+        {
+            if (_highlightFillGO == null) BuildHighlightFill();
+            if (_highlightLine   == null) BuildHighlightLine();
+            EnsurePulse(true);
+            ApplyHighlightStrength(sticky);              // restyles hover↔sticky + sets pulse base
+            if (_highlightFillGO != null) _highlightFillGO.SetActive(true);
+            _highlightLine?.gameObject.SetActive(true);
+        }
+        else
+        {
+            EnsurePulse(false);
+            if (_highlightFillGO != null) _highlightFillGO.SetActive(false);
+            _highlightLine?.gameObject.SetActive(false);
+        }
+    }
+
+    /// <summary>One combined fan-triangulated mesh covering every member tile's top face at
+    /// TopY + 0.06 (world space). Fanning each tile's WorldPoly around its own centre naturally
+    /// covers concave group shapes and rides per-tile elevation. Unlit, per-instance material.</summary>
+    void BuildHighlightFill()
+    {
+        if (Members == null || Members.Count == 0) return;
+
+        var verts = new List<Vector3>();
+        var tris  = new List<int>();
+        foreach (var m in Members)
+        {
+            if (m == null || m.WorldPoly == null || m.WorldPoly.Length < 3) continue;
+            var poly = m.WorldPoly;
+            int n    = poly.Length;
+            float y  = m.TopY + 0.06f;     // above faces (TopY), below rim (+0.105) — no z-fight
+
+            Vector3 c = Vector3.zero;
+            for (int i = 0; i < n; i++) c += poly[i];
+            c /= n;
+
+            int centerIdx = verts.Count;
+            verts.Add(new Vector3(c.x, y, c.z));
+            int rimStart = verts.Count;
+            for (int i = 0; i < n; i++) verts.Add(new Vector3(poly[i].x, y, poly[i].z));
+            for (int i = 0; i < n; i++)    // fan: 6 triangles per hex
+            {
+                tris.Add(centerIdx);
+                tris.Add(rimStart + i);
+                tris.Add(rimStart + (i + 1) % n);
+            }
+        }
+        if (verts.Count == 0) return;
+
+        var go = new GameObject("HighlightFill");
+        go.transform.SetParent(transform, false);
+        var mesh = new Mesh();
+        mesh.SetVertices(verts);
+        mesh.SetTriangles(tris, 0);
+        mesh.RecalculateBounds();          // unlit — no normals needed
+        go.AddComponent<MeshFilter>().sharedMesh = mesh;
+
+        _highlightFillMat = new Material(Shader.Find("Sprites/Default") ?? Shader.Find("Unlit/Color"));
+        _highlightFillMat.renderQueue = 3100;
+        var mr = go.AddComponent<MeshRenderer>();
+        mr.sharedMaterial = _highlightFillMat;
+        mr.sortingOrder   = 4;             // above borders/owner-rim (2-3), below rim(5)/yellow select(6)
+        _highlightFillGO  = go;
+    }
+
+    void BuildHighlightLine()
+    {
+        if (Outline == null || Outline.Length < 3) return;
+        var go = new GameObject("HighlightLine");
+        go.transform.SetParent(transform, false);
+        _highlightLine = go.AddComponent<LineRenderer>();
+        _highlightLine.useWorldSpace   = true;
+        _highlightLine.loop            = true;
+        _highlightLine.widthMultiplier = 0.22f;             // brighter, beefier accent rim
+        _highlightLine.sortingOrder    = 5;                 // above fill(4), below yellow selection (6)
+        var mat = MakeMat(new Color(0.62f, 0.90f, 1f));     // bright light blue
+        mat.renderQueue = 3100;
+        _highlightLine.sharedMaterial = mat;
+
+        _highlightLine.positionCount = Outline.Length;
+        for (int i = 0; i < Outline.Length; i++)   // STEP B — ride the members' raised tops
+            _highlightLine.SetPosition(i, new Vector3(Outline[i].x, TopYAt(Outline[i]) + 0.105f, Outline[i].z));
+    }
+
+    /// <summary>Hover (transient preview) vs sticky (committed click) styling. Sticky reads as a
+    /// visible "commit": more opaque fill, wider + brighter rim. Also feeds the pulse its base values.</summary>
+    void ApplyHighlightStrength(bool sticky)
+    {
+        Color fill     = sticky ? new Color(0.50f, 0.82f, 1.0f, 0.30f)
+                                : new Color(0.47f, 0.81f, 1.0f, 0.18f);
+        float rimWidth = sticky ? 0.24f : 0.20f;
+        Color rimCol   = sticky ? new Color(0.74f, 0.94f, 1f)     // slightly brighter on commit
+                                : new Color(0.62f, 0.90f, 1f);
+
+        if (_highlightFillMat != null) _highlightFillMat.color = fill;
+        if (_highlightLine != null)
+        {
+            _highlightLine.widthMultiplier  = rimWidth;
+            _highlightLine.sharedMaterial.color = rimCol;
+        }
+        if (_highlightPulse != null) _highlightPulse.SetBase(fill.a, rimWidth);
+    }
+
+    /// <summary>Toggles the one-sin breathing component on the fill GO (cheap: one group at a time).</summary>
+    void EnsurePulse(bool on)
+    {
+        if (on)
+        {
+            if (_highlightPulse == null && _highlightFillGO != null)
+                _highlightPulse = _highlightFillGO.AddComponent<HighlightPulse>();
+            if (_highlightPulse != null)
+            {
+                _highlightPulse.FillMat = _highlightFillMat;
+                _highlightPulse.Rim     = _highlightLine;
+                _highlightPulse.enabled = true;
+            }
+        }
+        else if (_highlightPulse != null)
+        {
+            _highlightPulse.enabled = false;
+        }
+    }
+
     // ── State ─────────────────────────────────────────────────────────────────
 
     /// <summary>Owner accent for the faint inner rim on owned tiles (audit M6).</summary>
@@ -520,5 +660,32 @@ public class TerritoryGroup : MonoBehaviour
     {
         var m = new Material(Shader.Find("Unlit/Color") ?? Shader.Find("Standard"));
         m.color = c; return m;
+    }
+}
+
+/// <summary>Subtle "breathing" pulse for the active region highlight — one sin per active group.
+/// Lerps the fill alpha ±0.06 and bumps the rim widthMultiplier +0.04. Uses unscaledTime so the
+/// highlight keeps breathing even while the game is paused on a selection.</summary>
+public class HighlightPulse : MonoBehaviour
+{
+    public Material     FillMat;   // per-instance fill material (alpha animated)
+    public LineRenderer Rim;       // accent rim (width animated)
+
+    float _baseAlpha = 0.18f;      // set from ApplyHighlightStrength (hover vs sticky)
+    float _baseRim   = 0.20f;
+
+    /// <summary>Re-seeds the pulse around the current hover/sticky base values.</summary>
+    public void SetBase(float alpha, float rim) { _baseAlpha = alpha; _baseRim = rim; }
+
+    void Update()
+    {
+        float p = 0.5f + 0.5f * Mathf.Sin(Time.unscaledTime * 4f);   // 0..1
+        if (FillMat != null)
+        {
+            var c = FillMat.color;
+            c.a   = _baseAlpha + (p - 0.5f) * 0.12f;   // ±0.06 around base alpha
+            FillMat.color = c;
+        }
+        if (Rim != null) Rim.widthMultiplier = _baseRim + p * 0.04f;
     }
 }
