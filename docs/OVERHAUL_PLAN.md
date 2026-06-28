@@ -21,7 +21,7 @@ Process: each phase = design agent → audit agent → implement → audit.
 - Each tier visual footprint grows **1→7 inner hexes** (slot fill order [0,1,4,2,5,3,6]); density rises with tier. Buildings must be DENSE + SMALL + DETAILED (not blocky): recognizable **royal palace** at capital center, packed small houses, **varied realistic roof colors** (terracotta/brown/slate/blue-grey).
 - **Upgrade scroll** (parchment) on clicking a built settlement/capital: cost w/ resource icons, name, time, Upgrade button + countdown; "Max Tier" at 5. All boxes = old-scroll style.
 - **Banner-when-occupied**: army on a settled/capital hex shown as a clickable banner (still movable); banner click selects army, hex/settlement click opens scroll. CharacterMover gets SetParkedOnSettlement(idx,bool).
-- **Audit fixes folded in**: IsAlive guards on all army-order entry points; reset _moveArmed on army switch; dismantle camp on every relocating action; DELETE dead artifacts (VoronoiGen.cs + Voronoi HexTile.Init, BuildTentVisual, duplicate 10s OccupyTerritory, HasBuiltTower stub, stale "6-wedge" comments). Delete files: HexManageController.cs, BuildSlotMarker.cs, VoronoiGen.cs.
+- **Audit fixes folded in**: IsAlive guards on all army-order entry points; reset _moveArmed on army switch; dismantle camp on every relocating action; DELETE dead artifacts (VoronoiGen.cs + Voronoi HexTile.Init, BuildTentVisual, duplicate 10s OccupyTerritory, HasBuiltTower stub, stale "6-wedge" comments). Delete files: ~~HexManageController.cs~~, BuildSlotMarker.cs, VoronoiGen.cs. ⚠️ **[SUPERSEDED 2026-06-28 by P-Core R3]** HexManageController was NOT deleted — R3 **revived** it as the 787-LOC drill-in "manage plots" controller; it is now a central UI dependency, not dead. See P_CORE_BUILD_PLAN.md R3 + DECISIONS. (DRIFT-5)
 - Full numeric per-tier table is in the design agent output (cost/time/footprint/income/housing/armycap/upkeep/defence per tier) — reproduce when implementing.
 
 ## ⭐ DIRECTION PIVOT (user, 2026-06-24, after 3 independent appraisals → docs/APPRAISAL_2026-06-24.md)
@@ -159,7 +159,7 @@ IN PROGRESS (background agents):
 - Art: BuildingArt.cs rewrite + new BuildingTex.cs + UnlitTexVertexColor.shader (MeshBuilder/family-materials/vertex-AO; agent a0b3aee).
 - UI: UIManager.cs overhaul (settlement chooser, upgrade scroll, Found-Capital btn, People/ArmyCap HUD; agent a3ea1f7).
 PENDING after agents return:
-- Delete HexManageController.cs + BuildSlotMarker.cs (UIManager refs them until overhaul lands).
+- Delete ~~HexManageController.cs~~ + BuildSlotMarker.cs (UIManager refs them until overhaul lands). ⚠️ **[SUPERSEDED 2026-06-28 by P-Core R3]** HexManageController was revived as the R3 drill-in "manage plots" controller — kept, not deleted (DRIFT-5).
 - Audit both agent outputs; compile-verify (Unity headless, mind editor lockfile); then P1 integration + UX audits; then P2→P4.
 Risk notes to verify in-engine: banner far-corner cross-hex near-rim click (clicks audit M3); settlement art vertex budget; capital spire vs flag height (m4).
 
