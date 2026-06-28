@@ -210,6 +210,8 @@ public class GameManager : MonoBehaviour, IRealmQuery
     public event Action<HexTile>           OnStructuresChanged;
     // R4 — an army's unit roster changed (raise/disband/death) → army-management UI refresh
     public event Action                    OnArmiesChanged;
+    // R5 — research state changed (started / progressed / completed) → tech-tree UI refresh
+    public event Action                    OnResearchChanged;
 
     static bool PointerOverUI() =>
         UnityEngine.EventSystems.EventSystem.current != null &&
@@ -299,6 +301,7 @@ public class GameManager : MonoBehaviour, IRealmQuery
         OnPopulationChanged?.Invoke(People, PopCap, ArmyCap);
 
         StartCoroutine(IncomeCoroutine());
+        StartCoroutine(ResearchCoroutine());   // R5 — per-frame research timer (decoupled from the 5s tick)
         OnAwaitingCapitalSite?.Invoke();   // UI shows "Select a hex to found your capital"
     }
 
@@ -614,8 +617,10 @@ public class GameManager : MonoBehaviour, IRealmQuery
         var t1 = EffectiveCost(kind, 1, hex);
         Spend(t1);
         // feature 3 — a new settlement build takes 3s (overrides the per-tier table seconds).
-        hex.SetSettlementConstruction(kind, 1, SETTLE_BUILD_SECONDS);
-        OnSettlementChanged?.Invoke(hex, kind, 1, SlotState.UnderConstruction, Mathf.CeilToInt(SETTLE_BUILD_SECONDS));
+        // R5 — Efficiency research cut applies to settlement builds too (was missed: dev_eff no-op'd here).
+        float buildSecs = ScaledBuildSeconds(SETTLE_BUILD_SECONDS);
+        hex.SetSettlementConstruction(kind, 1, buildSecs);
+        OnSettlementChanged?.Invoke(hex, kind, 1, SlotState.UnderConstruction, Mathf.CeilToInt(buildSecs));
         StartCoroutine(SettlementBuildCoroutine(hex, kind, 1, isNewBuild: true));
     }
 
@@ -634,8 +639,10 @@ public class GameManager : MonoBehaviour, IRealmQuery
         var nt   = EffectiveCost(hex.Settle, next, hex);
         Spend(nt);
         // feature 3 — a tier upgrade takes 5s (overrides the per-tier table seconds).
-        hex.SetSettlementUpgrading(next, SETTLE_UPGRADE_SECONDS);
-        OnSettlementChanged?.Invoke(hex, hex.Settle, next, SlotState.UnderConstruction, Mathf.CeilToInt(SETTLE_UPGRADE_SECONDS));
+        // R5 — Efficiency research cut applies to settlement upgrades too.
+        float upgSecs = ScaledBuildSeconds(SETTLE_UPGRADE_SECONDS);
+        hex.SetSettlementUpgrading(next, upgSecs);
+        OnSettlementChanged?.Invoke(hex, hex.Settle, next, SlotState.UnderConstruction, Mathf.CeilToInt(upgSecs));
         StartCoroutine(SettlementBuildCoroutine(hex, hex.Settle, next, isNewBuild: false));
     }
 
@@ -726,8 +733,13 @@ public class GameManager : MonoBehaviour, IRealmQuery
         bool offered = false;
         for (int i = 0; i < avail.Count; i++) if (avail[i] == kind) { offered = true; break; }
         if (!offered) return false;
+        // R5 Stage 2 — research-gated kinds (Magic Tower / Embassy) aren't buildable until unlocked.
+        if (!IsBuildingUnlocked(kind)) return false;
+        // R5 — University is capital-only AND needs capital tier ≥ 3 (AvailableFor can't express a tier gate).
+        if (kind == BuildingKind.University && hex.SettleTier < 3) return false;
         if (hex.GetBuilding(kind) != null) return false;          // one of each kind
-        // feature 4 — the building-slot count cap is removed; a settlement may hold any number.
+        // feature 4 — no per-hex count cap; instead a realm-wide CONCURRENT-build limiter (USER DECISION a).
+        if (AtBuildLimit) return false;                           // "build slots full" (surfaced by UI)
         return CanAffordBuilding(BuildingCatalog.Get(kind, 1));
     }
 
@@ -738,7 +750,8 @@ public class GameManager : MonoBehaviour, IRealmQuery
         SpendBuilding(d);
         var b = new SettlementBuilding
         {
-            Kind = kind, Level = 1, State = SlotState.UnderConstruction, TimeRemaining = d.BuildSeconds,
+            Kind = kind, Level = 1, State = SlotState.UnderConstruction,
+            TimeRemaining = ScaledBuildSeconds(d.BuildSeconds),   // R5 — Efficiency cut applied at the seed
         };
         hex.Buildings.Add(b);
         OnBuildingsChanged?.Invoke(hex);
@@ -753,6 +766,7 @@ public class GameManager : MonoBehaviour, IRealmQuery
         int next = b.Level + 1;
         // Prerequisite (R2): building level ≤ SettleTier. Effective max = min(MaxLevel, SettleTier).
         if (next > Mathf.Min(BuildingCatalog.MaxLevel(kind), hex.SettleTier)) return false;
+        if (AtBuildLimit) return false;                          // R5 — concurrent-build limiter
         return CanAffordBuilding(BuildingCatalog.Get(kind, next));
     }
 
@@ -764,28 +778,33 @@ public class GameManager : MonoBehaviour, IRealmQuery
         var d    = BuildingCatalog.Get(kind, next);
         SpendBuilding(d);
         b.State         = SlotState.UnderConstruction;
-        b.TimeRemaining = d.BuildSeconds;
+        b.TimeRemaining = ScaledBuildSeconds(d.BuildSeconds);   // R5 — Efficiency cut
         OnBuildingsChanged?.Invoke(hex);
         StartCoroutine(BuildingConstructionCoroutine(hex, b, next));
     }
 
     IEnumerator BuildingConstructionCoroutine(HexTile hex, SettlementBuilding b, int targetLevel)
     {
-        // R2 fix: also watch hex.SettleState — ClearSettlement/Abandon clears the buildings list
-        // but does NOT flip this building's own State, so guarding on b.State alone let an
-        // abandoned-mid-build building still complete and fire a spurious recompute on a dead hex.
-        while (b.State == SlotState.UnderConstruction && b.TimeRemaining > 0f
-               && hex.SettleState == SlotState.Built)
+        _activeBuilds++;   // R5 — occupies a concurrent-build slot until it completes / cancels
+        try
         {
-            b.TimeRemaining -= Time.deltaTime;
-            yield return null;
+            // R2 fix: also watch hex.SettleState — ClearSettlement/Abandon clears the buildings list
+            // but does NOT flip this building's own State, so guarding on b.State alone let an
+            // abandoned-mid-build building still complete and fire a spurious recompute on a dead hex.
+            while (b.State == SlotState.UnderConstruction && b.TimeRemaining > 0f
+                   && hex.SettleState == SlotState.Built)
+            {
+                b.TimeRemaining -= Time.deltaTime;
+                yield return null;
+            }
+            if (b.State != SlotState.UnderConstruction || hex.SettleState != SlotState.Built)
+                yield break;   // cancelled (shell abandoned/cleared mid-build)
+            b.State = SlotState.Built;
+            b.Level = targetLevel;
+            _sim.Recompute(CapitalFounded, CastleTile);   // Housing buildings raise PopCap immediately
+            OnBuildingsChanged?.Invoke(hex);
         }
-        if (b.State != SlotState.UnderConstruction || hex.SettleState != SlotState.Built)
-            yield break;   // cancelled (shell abandoned/cleared mid-build)
-        b.State = SlotState.Built;
-        b.Level = targetLevel;
-        _sim.Recompute(CapitalFounded, CastleTile);   // Housing buildings raise PopCap immediately
-        OnBuildingsChanged?.Invoke(hex);
+        finally { _activeBuilds = Mathf.Max(0, _activeBuilds - 1); }
     }
 
     // ── R3: small-hex PLOT structures — drill-in + build (level 1) + upgrade ──────
@@ -827,6 +846,7 @@ public class GameManager : MonoBehaviour, IRealmQuery
         if (hex.GetSlot(slot) != null) return false;                         // plot already taken
         if (kind == StructureKind.None) return false;
         if (!StructureCatalog.BuildableOn(kind, hex.Biome, hex.IsMountain)) return false;  // biome gate
+        if (AtBuildLimit) return false;   // R5 — realm-wide concurrent-build limiter (R3 plots keep all 7)
         return CanAffordStructure(StructureCatalog.Get(kind, 1));
     }
 
@@ -835,10 +855,11 @@ public class GameManager : MonoBehaviour, IRealmQuery
         if (!CanBuildStructure(hex, slot, kind)) return;
         var d = StructureCatalog.Get(kind, 1);
         SpendStructure(d);
+        float secs = ScaledBuildSeconds(d.BuildSeconds);   // R5 — Efficiency cut
         var s = new SmallHexStructure
         {
-            Kind = kind, Level = 1, State = SlotState.UnderConstruction, TimeRemaining = d.BuildSeconds,
-            BuildDuration = d.BuildSeconds, IsUpgrading = false,   // R3
+            Kind = kind, Level = 1, State = SlotState.UnderConstruction, TimeRemaining = secs,
+            BuildDuration = secs, IsUpgrading = false,   // R3
         };
         hex.SetSlot(slot, s);
         OnStructuresChanged?.Invoke(hex);
@@ -853,6 +874,7 @@ public class GameManager : MonoBehaviour, IRealmQuery
         if (s == null || s.State != SlotState.Built) return false;
         int next = s.Level + 1;
         if (next > StructureCatalog.MaxLevel(s.Kind)) return false;
+        if (AtBuildLimit) return false;   // R5 — concurrent-build limiter
         return CanAffordStructure(StructureCatalog.Get(s.Kind, next));
     }
 
@@ -863,9 +885,10 @@ public class GameManager : MonoBehaviour, IRealmQuery
         int next = s.Level + 1;
         var d    = StructureCatalog.Get(s.Kind, next);
         SpendStructure(d);
+        float secs = ScaledBuildSeconds(d.BuildSeconds);   // R5 — Efficiency cut
         s.State         = SlotState.UnderConstruction;
-        s.TimeRemaining = d.BuildSeconds;
-        s.BuildDuration = d.BuildSeconds;   // R3 — progress-bar denominator
+        s.TimeRemaining = secs;
+        s.BuildDuration = secs;   // R3 — progress-bar denominator
         s.IsUpgrading   = true;             // R3 — cancel reverts (does NOT clear) an upgrade
         OnStructuresChanged?.Invoke(hex);
         StartCoroutine(StructureConstructionCoroutine(hex, s, next));
@@ -873,23 +896,28 @@ public class GameManager : MonoBehaviour, IRealmQuery
 
     IEnumerator StructureConstructionCoroutine(HexTile hex, SmallHexStructure s, int targetLevel)
     {
-        // Guard ownership + non-settlement mid-build: losing the hex (ClearSlots) or a settlement
-        // founded on it must cancel the in-flight structure rather than completing on a dead plot.
-        while (s.State == SlotState.UnderConstruction && s.TimeRemaining > 0f
-               && hex.PlotsAvailable)
+        _activeBuilds++;   // R5 — occupies a concurrent-build slot until it completes / cancels
+        try
         {
-            s.TimeRemaining -= Time.deltaTime;
-            yield return null;
+            // Guard ownership + non-settlement mid-build: losing the hex (ClearSlots) or a settlement
+            // founded on it must cancel the in-flight structure rather than completing on a dead plot.
+            while (s.State == SlotState.UnderConstruction && s.TimeRemaining > 0f
+                   && hex.PlotsAvailable)
+            {
+                s.TimeRemaining -= Time.deltaTime;
+                yield return null;
+            }
+            // Re-fetch ownership: if the hex changed hands its _slots were nulled, so this object is orphaned.
+            if (s.State != SlotState.UnderConstruction || !hex.PlotsAvailable)
+                yield break;   // cancelled (ownership lost / settlement founded mid-build)
+            bool housingChanged = StructureCatalog.Get(s.Kind, targetLevel).HousingBonus > 0;
+            s.State       = SlotState.Built;
+            s.Level       = targetLevel;
+            s.IsUpgrading = false;   // R3
+            if (housingChanged) _sim.Recompute(CapitalFounded, CastleTile);   // Village housing raises PopCap immediately
+            OnStructuresChanged?.Invoke(hex);
         }
-        // Re-fetch ownership: if the hex changed hands its _slots were nulled, so this object is orphaned.
-        if (s.State != SlotState.UnderConstruction || !hex.PlotsAvailable)
-            yield break;   // cancelled (ownership lost / settlement founded mid-build)
-        bool housingChanged = StructureCatalog.Get(s.Kind, targetLevel).HousingBonus > 0;
-        s.State       = SlotState.Built;
-        s.Level       = targetLevel;
-        s.IsUpgrading = false;   // R3
-        if (housingChanged) _sim.Recompute(CapitalFounded, CastleTile);   // Village housing raises PopCap immediately
-        OnStructuresChanged?.Invoke(hex);
+        finally { _activeBuilds = Mathf.Max(0, _activeBuilds - 1); }
     }
 
     /// <summary>R3 — cancel an in-flight build/upgrade (only while UnderConstruction). 50% refund
@@ -917,11 +945,334 @@ public class GameManager : MonoBehaviour, IRealmQuery
         }
         else
         {
-            hex.SetSlot(slot, null);           // never built — clear the plot
+            s.State = SlotState.Built;         // R5 — flip off UnderConstruction so the orphaned coroutine
+            hex.SetSlot(slot, null);           // exits its loop now and frees the concurrent-build slot
         }
 
         OnResourcesChanged?.Invoke(Food, Wood, Stone, Gold, Mana);
         OnStructuresChanged?.Invoke(hex);
+    }
+
+    // ════════════════════════════════════════════════════════════════════════════
+    // R5 — RESEARCH LAYER (University → tech tree). All in-memory (no save); INERT until a node fires.
+    // ════════════════════════════════════════════════════════════════════════════
+
+    readonly ResearchState _research = new ResearchState();
+    /// <summary>Live research progress (researched set + in-flight projects). Read by the tech-tree UI.</summary>
+    public ResearchState Research => _research;
+
+    // ── R5 Stage 2 (Development) — research-gated buildings + the market exchange charter (in-memory). ──
+    // Buildings that only become buildable once their unlock node is researched. Everything NOT in this
+    // gated set is unlocked by default (so existing buildings stay available). INERT until a node fires.
+    readonly HashSet<BuildingKind> _unlockedBuildings = new HashSet<BuildingKind>();
+    static readonly BuildingKind[] s_gatedBuildings = { BuildingKind.MagicTower, BuildingKind.Embassy };
+    bool _marketCharter;   // dev_market researched → the on-map resource exchange is available.
+
+    /// <summary>True if this building kind may be built (default-unlocked unless it is a research-gated kind
+    /// whose unlock node hasn't been researched yet). Drives CanBuildBuilding + the UI build list.</summary>
+    public bool IsBuildingUnlocked(BuildingKind kind)
+    {
+        for (int i = 0; i < s_gatedBuildings.Length; i++)
+            if (s_gatedBuildings[i] == kind) return _unlockedBuildings.Contains(kind);
+        return true;   // everything else is available from the start
+    }
+
+    /// <summary>Highest researched road tier (0..5). Drives the army move bonus + road gold income.</summary>
+    public int RoadTier => _research.RoadTier;
+    /// <summary>Realm-wide army map move-speed multiplier from roads (1.0 = no roads; +6% per tier).</summary>
+    public float RoadMoveMult => 1f + 0.06f * _research.RoadTier;
+    /// <summary>Flat gold/tick a given road tier adds to the realm economy (escalating, matches catalog tags).</summary>
+    public static int RoadGoldFor(int tier)
+    {
+        switch (Mathf.Clamp(tier, 0, 5))
+        {
+            case 1:  return 2;
+            case 2:  return 4;
+            case 3:  return 7;
+            case 4:  return 11;
+            case 5:  return 16;
+            default: return 0;
+        }
+    }
+    /// <summary>True once the Trade Charter (dev_market) is researched → the on-map exchange is usable.</summary>
+    public bool MarketUnlocked => _marketCharter;
+
+    // ── On-map resource exchange (unlocked by dev_market) ──────────────────────────
+    // Resource indices match RealmSim / ResearchCatalog: 0 Food, 1 Wood, 2 Stone, 3 Gold, 4 Mana, 5 Metal.
+    // Rate: give EXCHANGE_RATE of the source per 1 of the target (2:1 — ⟨calibrate⟩). The exchange can
+    // NEVER create resources from nothing or drive a stockpile negative (validated in CanExchange).
+    public const int EXCHANGE_RATE = 2;
+
+    int GetResource(int idx)
+    {
+        switch (idx)
+        {
+            case 0: return Food;  case 1: return Wood;  case 2: return Stone;
+            case 3: return Gold;  case 4: return Mana;  case 5: return Metal;
+            default: return 0;
+        }
+    }
+    void AddResource(int idx, int delta)
+    {
+        switch (idx)
+        {
+            case 0: Food  = Mathf.Max(0, Food  + delta); break;
+            case 1: Wood  = Mathf.Max(0, Wood  + delta); break;
+            case 2: Stone = Mathf.Max(0, Stone + delta); break;
+            case 3: Gold  = Mathf.Max(0, Gold  + delta); break;
+            case 4: Mana  = Mathf.Max(0, Mana  + delta); break;
+            case 5: Metal = Mathf.Max(0, Metal + delta); break;
+        }
+    }
+
+    /// <summary>Current stockpile of resource <paramref name="idx"/> (0 Food … 5 Metal) — for the exchange UI.</summary>
+    public int GetResourceAmount(int idx) => GetResource(idx);
+
+    /// <summary>Largest sensible amount of resource <paramref name="idx"/> to spend in one exchange — its
+    /// stockpile floored to a whole multiple of the rate, so "Max" never burns a no-yield remainder.</summary>
+    public int ExchangeMaxSpend(int idx) => Mathf.Max(0, GetResource(idx) / EXCHANGE_RATE * EXCHANGE_RATE);
+
+    /// <summary>How much of <paramref name="toIdx"/> the player would receive for spending
+    /// <paramref name="fromAmount"/> of <paramref name="fromIdx"/> (floored; 0 if the trade is invalid).</summary>
+    public int ExchangeYield(int fromIdx, int toIdx, int fromAmount)
+    {
+        if (!_marketCharter) return 0;
+        if (fromIdx < 0 || fromIdx > 5 || toIdx < 0 || toIdx > 5 || fromIdx == toIdx) return 0;
+        if (fromAmount <= 0) return 0;
+        return fromAmount / EXCHANGE_RATE;   // floor; needs ≥ EXCHANGE_RATE to yield anything
+    }
+
+    /// <summary>Can the player exchange <paramref name="fromAmount"/> of one resource for another right now?</summary>
+    public bool CanExchange(int fromIdx, int toIdx, int fromAmount)
+    {
+        if (!GameplayEnabled) return false;
+        int yield = ExchangeYield(fromIdx, toIdx, fromAmount);
+        if (yield <= 0) return false;                       // invalid pair / nothing produced
+        return GetResource(fromIdx) >= fromAmount;          // can't overspend / go negative
+    }
+
+    /// <summary>Spend <paramref name="fromAmount"/> of one resource for the floored 2:1 yield of another.
+    /// No-ops (and creates nothing) unless CanExchange passes.</summary>
+    public void DoExchange(int fromIdx, int toIdx, int fromAmount)
+    {
+        if (!CanExchange(fromIdx, toIdx, fromAmount)) return;
+        int yield = ExchangeYield(fromIdx, toIdx, fromAmount);
+        AddResource(fromIdx, -fromAmount);   // spend (clamped ≥0; CanExchange already guaranteed enough)
+        AddResource(toIdx,   +yield);        // grant the floored yield
+        OnResourcesChanged?.Invoke(Food, Wood, Stone, Gold, Mana);
+    }
+
+    // ── Concurrent-build limiter (USER DECISION a) — a realm-wide cap on how many buildings/structures
+    // may be UNDER CONSTRUCTION at once. Starts 1; the Economy "builder-slot" nodes raise it 1→2→3.
+    // HexTile.BuildingSlotCap STAYS int.MaxValue — this is a concurrency limit, not a per-hex count cap. ──
+    int _buildLimit = 1;
+    int _activeBuilds;
+    /// <summary>Max concurrent constructions (1..3), raised by Economy builder-slot research.</summary>
+    public int BuildLimit => Mathf.Clamp(_buildLimit, 1, 3);
+    /// <summary>How many buildings/structures are currently under construction across the realm.</summary>
+    public int ActiveBuilds => _activeBuilds;
+    /// <summary>True when no further construction may START until one finishes.</summary>
+    public bool AtBuildLimit => _activeBuilds >= BuildLimit;
+
+    /// <summary>University level on the CAPITAL tile (0 if not built / capital lost). Gates research depth.</summary>
+    public int UniversityLevel
+    {
+        get
+        {
+            if (CastleTile == null || !CastleTile.IsOwned || CastleTile.SettleState != SlotState.Built)
+                return 0;   // capital lost/abandoned → research depth collapses (guarded everywhere)
+            var u = CastleTile.GetBuilding(BuildingKind.University);
+            return (u != null && u.State == SlotState.Built) ? u.Level : 0;
+        }
+    }
+
+    /// <summary>True once a University is built on the capital (research entry point exists).</summary>
+    public bool HasUniversity => UniversityLevel > 0;
+
+    /// <summary>True if a University building is present on a held capital in ANY state (Built OR
+    /// UnderConstruction). Used to guard research cancellation so UPGRADING the University — which
+    /// flips it to UnderConstruction and momentarily drops UniversityLevel to 0 — does NOT wipe
+    /// in-flight research. Only a truly lost/abandoned capital (no University at all) cancels research.</summary>
+    public bool UniversityExists
+    {
+        get
+        {
+            if (CastleTile == null || !CastleTile.IsOwned || CastleTile.SettleState != SlotState.Built)
+                return false;
+            return CastleTile.GetBuilding(BuildingKind.University) != null;
+        }
+    }
+
+    // ── Research-time scaling: empire-tax (anti-snowball) × library speed-up × efficiency ──
+    /// <summary>Owned BUILT settlements (drives the empire-size research tax).</summary>
+    public int OwnedSettlementCount
+    {
+        get
+        {
+            int n = 0;
+            foreach (var m in ((IRealmQuery)this).OwnedTiles())
+                if (m.SettleState == SlotState.Built && m.HasSettlement) n++;
+            return n;
+        }
+    }
+
+    /// <summary>Count of BUILT buildings of a kind across all owned built settlements.</summary>
+    public int CountBuildings(BuildingKind kind)
+    {
+        int n = 0;
+        foreach (var m in ((IRealmQuery)this).OwnedTiles())
+        {
+            if (m.SettleState != SlotState.Built || m.BuildingCount == 0) continue;
+            foreach (var b in m.Buildings)
+                if (b.Kind == kind && b.State == SlotState.Built) n++;
+        }
+        return n;
+    }
+
+    // Empire tax (USER DECISION c, GENTLE): ×(1 + 0.05×(ownedSettlements−1)), clamped [1,2].
+    float EmpireTax => Mathf.Clamp(1f + 0.05f * (OwnedSettlementCount - 1), 1f, 2f);
+    // Each Library cuts research time −15% (floor −60%).
+    float LibraryMult => Mathf.Clamp(1f - 0.15f * CountBuildings(BuildingKind.Library), 0.40f, 1f);
+    // Efficiency research nodes cut research time (clamped, stacks).
+    float EfficiencyMult => Mathf.Clamp(1f - _research.EfficiencyPct, 0.40f, 1f);
+
+    /// <summary>Build/upgrade time multiplier from researched Efficiency nodes (1.0 until researched).</summary>
+    public float BuildTimeMult => Mathf.Clamp(1f - _research.EfficiencyPct, 0.40f, 1f);
+    /// <summary>Scales a base build/upgrade duration by the Efficiency cut (floor 0.5s).</summary>
+    public float ScaledBuildSeconds(float baseSecs) => Mathf.Max(0.5f, baseSecs * BuildTimeMult);
+
+    int   ScaledGold(ResearchNodeDef n) => Mathf.CeilToInt(n.CostGold * EmpireTax);
+    int   ScaledMana(ResearchNodeDef n) => Mathf.CeilToInt(n.CostMana * EmpireTax);
+    float EffectiveSecs(ResearchNodeDef n) =>
+        Mathf.Max(0.5f, ResearchCatalog.BASE_SECS * EmpireTax * LibraryMult * EfficiencyMult);
+
+    /// <summary>Scaled Gold/Mana cost a node currently costs (after empire-tax) — for UI affordability.</summary>
+    public void ResearchCost(string id, out int gold, out int mana)
+    {
+        var n = ResearchCatalog.Get(id);
+        gold = ScaledGold(n); mana = ScaledMana(n);
+    }
+
+    /// <summary>Why a node can't be researched right now ("" = it CAN). For the tech-tree UI.</summary>
+    public string ResearchBlockedReason(string id)
+    {
+        var n = ResearchCatalog.Get(id);
+        if (n.Id == null) return "unknown";
+        if (_research.IsDone(id))                            return "researched";
+        if (_research.IsActive(id))                          return "in progress";
+        if (_research.InProgress.Count >= _research.ResearchSlots) return "No free slot";
+        if (UniversityLevel < n.UniLevelReq)                return $"Requires University L{n.UniLevelReq}";
+        if (n.PrereqId != "" && !_research.IsDone(n.PrereqId))
+            return $"Requires {ResearchCatalog.Get(n.PrereqId).DisplayName}";
+        int g = ScaledGold(n), m = ScaledMana(n);
+        if (Gold < g || Mana < m)
+        {
+            var parts = new List<string>();
+            if (Gold < g) parts.Add($"{g}G");
+            if (Mana < m) parts.Add($"{m}M");
+            return "Need " + string.Join(" ", parts);
+        }
+        return "";
+    }
+
+    /// <summary>Can the player START this node right now?</summary>
+    public bool CanResearch(string id) => ResearchBlockedReason(id) == "";
+
+    /// <summary>Pay the (taxed) cost and queue a node into a free research slot.</summary>
+    public void StartResearch(string id)
+    {
+        if (!CanResearch(id)) return;
+        var n = ResearchCatalog.Get(id);
+        Gold -= ScaledGold(n); Mana -= ScaledMana(n);
+        OnResourcesChanged?.Invoke(Food, Wood, Stone, Gold, Mana);
+        float secs = EffectiveSecs(n);
+        _research.InProgress.Add(new ResearchState.Active { Id = id, Total = secs, Remaining = secs });
+        OnResearchChanged?.Invoke();
+    }
+
+    /// <summary>Apply a finished node's tagged effect — the single dispatch spine for every system.</summary>
+    void CompleteResearch(string id)
+    {
+        var n = ResearchCatalog.Get(id);
+        if (n.Id == null) return;
+        _research.Done.Add(id);
+        switch (n.Effect)
+        {
+            case ResearchEffect.ArmySlots:                            // Military → army tokens
+                SetArmySlots(n.Payload);
+                break;
+            case ResearchEffect.ProdPercent:                         // Economy → per-resource production %
+                if (n.Payload >= 0 && n.Payload < _sim.ProdMult.Length)
+                    _sim.ProdMult[n.Payload] += n.EffectPct;
+                break;
+            case ResearchEffect.BuilderSlot:                         // Economy → concurrent-build limiter
+                _buildLimit = Mathf.Clamp(Mathf.Max(_buildLimit, n.Payload), 1, 3);
+                break;
+            case ResearchEffect.ResearchSlot:                        // Development → 2nd research slot
+                _research.ResearchSlots = Mathf.Max(_research.ResearchSlots, 2);
+                break;
+            case ResearchEffect.Efficiency:                          // Development → −build/research time
+                _research.EfficiencyPct += n.EffectPct;
+                break;
+            case ResearchEffect.Roads:                               // Development → army move + road gold
+                _research.RoadTier = Mathf.Clamp(Mathf.Max(_research.RoadTier, n.Payload), 0, 5);
+                _sim.RoadGoldBonus = RoadGoldFor(_research.RoadTier);
+                break;
+            case ResearchEffect.UnlockBuilding:                      // Development → make a building buildable
+                _unlockedBuildings.Add((BuildingKind)n.Payload);
+                break;
+            case ResearchEffect.MarketCharter:                       // Development → on-map resource exchange
+                _marketCharter = true;
+                break;
+        }
+        OnResearchChanged?.Invoke();
+    }
+
+    // Per-frame research timer (decoupled from the 5s economy cadence, like the build coroutines).
+    // The countdown UI refresh is throttled (~4 Hz) so the tech-tree panel isn't torn down every frame.
+    IEnumerator ResearchCoroutine()
+    {
+        float uiAccum = 0f;
+        while (true)
+        {
+            yield return null;
+            if (!GameplayEnabled) continue;
+
+            // Guard the University single-point-of-failure: if the capital (and thus the University) is
+            // lost/abandoned, cancel any in-flight research rather than completing it on a dead host.
+            // Key off University EXISTENCE (any state), NOT its level — else upgrading the University
+            // (briefly UnderConstruction → level 0) would wrongly wipe + forfeit in-flight research.
+            if (!UniversityExists)
+            {
+                if (_research.InProgress.Count > 0)
+                {
+                    _research.InProgress.Clear();
+                    OnResearchChanged?.Invoke();
+                }
+                continue;
+            }
+            if (_research.InProgress.Count == 0) continue;
+
+            bool completed = false;
+            for (int i = _research.InProgress.Count - 1; i >= 0; i--)
+            {
+                var a = _research.InProgress[i];
+                a.Remaining -= Time.deltaTime;
+                if (a.Remaining <= 0f)
+                {
+                    _research.InProgress.RemoveAt(i);
+                    CompleteResearch(a.Id);
+                    completed = true;
+                }
+            }
+            uiAccum += Time.deltaTime;
+            if (completed || uiAccum >= 0.25f)   // throttle countdown refreshes (~4 Hz)
+            {
+                uiAccum = 0f;
+                OnResearchChanged?.Invoke();   // drives the countdown bar (+ effect refresh on completion)
+            }
+            if (completed) _sim.Recompute(CapitalFounded, CastleTile);
+        }
     }
 
     // ── Action: Move Army ─────────────────────────────────────────────────────
@@ -1004,13 +1355,15 @@ public class GameManager : MonoBehaviour, IRealmQuery
         var path = HexPathfinder.FindPath(ActiveArmy.CurrentTile, target, _grid);
         int steps = path != null ? Mathf.Max(0, path.Count - 1) : 0;
         // R5 — faster regiments (higher ArmyMapSpeed) take less time per hex; pathing unchanged.
-        float speed = Mathf.Max(0.01f, ActiveArmy != null ? ActiveArmy.ArmyMapSpeed : 1f);
+        // R5 Stage 2 — realm Roads further speed every army (RoadMoveMult = 1 + 6%·tier; 1.0 until researched).
+        float speed = Mathf.Max(0.01f, ActiveArmy != null ? ActiveArmy.ArmyMapSpeed : 1f) * RoadMoveMult;
         return Mathf.Max(1, Mathf.CeilToInt(steps * SEC_PER_HEX / speed));
     }
 
-    /// <summary>R5 — per-hex animation duration for an army, scaled by its slowest regiment's map speed.</summary>
+    /// <summary>R5 — per-hex animation duration for an army, scaled by its slowest regiment's map speed.
+    /// R5 Stage 2 — also divided by RoadMoveMult so researched Roads visibly quicken the march.</summary>
     float ArmySecsPerHex(ArmyData army) =>
-        _mover.BaseSecsPerHex / Mathf.Max(0.01f, army != null ? army.ArmyMapSpeed : 1f);
+        _mover.BaseSecsPerHex / (Mathf.Max(0.01f, army != null ? army.ArmyMapSpeed : 1f) * RoadMoveMult);
 
     public void ConfirmMove(HexTile target)
     {

@@ -24,6 +24,15 @@ public class RealmSim
     // refresh the 5-arg event still triggers each tick.
     public int Food, Wood, Stone, Gold, Mana, Metal;
 
+    // ── R5 research hook — per-resource production multiplier (ONE-WAY: GameManager sets these from
+    // CompleteResearch; the sim never calls back). Index order matches Tick: Food,Wood,Stone,Gold,Mana,
+    // Metal. Defaults 1.0 → byte-identical economy until an Economy ProdPercent node fires. ──
+    public readonly float[] ProdMult = { 1f, 1f, 1f, 1f, 1f, 1f };
+
+    // ── R5 Stage 2 research hook — flat road GOLD income per tick (ONE-WAY: GameManager sets this from
+    // CompleteResearch when a Roads node finishes). Default 0 → byte-identical economy until roads exist. ──
+    public int RoadGoldBonus;
+
     // ── Population / military capacity ──────────────────────────────────────────
     public int People, PopCap;
     public int ArmyCap = ARMY_CAP_BASE;
@@ -181,10 +190,11 @@ public class RealmSim
         float occupancy = (a.Housing <= 0) ? 0f : Mathf.Clamp01(People / (float)a.Housing);
 
         // production (round-half-up). Wood has no source in R0 (extractors restore it in R3).
-        Food  += RoundUp(a.BaseFood  * occupancy);
-        Gold  += RoundUp(a.BaseGold  * occupancy);
-        Stone += RoundUp(a.BaseStone * occupancy);   // Mine stone (settlement income)
-        Metal += RoundUp(a.BaseMetal * occupancy);   // R6 — settlement Metal (0 today), occupancy-scaled
+        // R5 — each line is scaled by ProdMult[r] (default 1.0 → unchanged until research raises it).
+        Food  += RoundUp(a.BaseFood  * occupancy * ProdMult[0]);
+        Gold  += RoundUp(a.BaseGold  * occupancy * ProdMult[3]);
+        Stone += RoundUp(a.BaseStone * occupancy * ProdMult[2]);   // Mine stone (settlement income)
+        Metal += RoundUp(a.BaseMetal * occupancy * ProdMult[5]);   // R6 — settlement Metal (0 today), occupancy-scaled
 
         // R5 — army upkeep scales with MEN: each regiment costs Men × per-man Food/Gold upkeep.
         int armyFood = 0, armyGold = 0;
@@ -214,15 +224,18 @@ public class RealmSim
 
         ArmyCap = ARMY_CAP_BASE + a.ArmyCapBonus;
 
-        Mana += a.BaseMana;   // R2 — Shrine/Library mana is flat (not pop-driven), applied pre-clamp
+        Mana += RoundUp(a.BaseMana * ProdMult[4]);   // R2 — Shrine/Library mana is flat (not pop-driven), pre-clamp
 
         // R3 — plot-extractor yields are FLAT (NOT occupancy-scaled): they're worked by realm labor,
         // not a local pop pool. Wood's ONLY source is the Lumberyard (FlatWood). Applied pre-clamp.
-        Food  += a.FlatFood;
-        Wood  += a.FlatWood;
-        Stone += a.FlatStone;
-        Mana  += a.FlatMana;
-        Metal += a.FlatMetal;   // R6 — Mine extractor yield (flat, like the others)
+        // R5 — also scaled by ProdMult[r] (default 1.0 → identical; RoundUp(int*1.0) == int).
+        Food  += RoundUp(a.FlatFood  * ProdMult[0]);
+        Wood  += RoundUp(a.FlatWood  * ProdMult[1]);
+        Stone += RoundUp(a.FlatStone * ProdMult[2]);
+        Mana  += RoundUp(a.FlatMana  * ProdMult[4]);
+        Metal += RoundUp(a.FlatMetal * ProdMult[5]);   // R6 — Mine extractor yield (flat, like the others)
+
+        Gold += RoadGoldBonus;   // R5 Stage 2 — flat road trade income (0 until a Roads node is researched)
 
         Food = Mathf.Max(0, Food); Wood = Mathf.Max(0, Wood);
         Stone = Mathf.Max(0, Stone); Gold = Mathf.Max(0, Gold); Mana = Mathf.Max(0, Mana);

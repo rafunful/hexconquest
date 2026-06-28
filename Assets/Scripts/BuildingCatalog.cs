@@ -22,6 +22,12 @@ public enum BuildingKind : byte
     RoyalPalace, RoyalBarracks, GrandArena, RoyalLibrary, AdventurersTavern, RoyalForge,
     // ── Deferred (enum stubs only — NOT in the catalog table, NOT offered by AvailableFor) ──
     Roads, Bank, Council, Embassy,
+    // ── R5 research layer — University (capital-only, gates research) + Library (universal, speeds it).
+    //    Appended at the end so existing enum values are unchanged (no save system → migration-free). ──
+    University, Library,
+    // ── R5 Stage 2 (Development) — Magic Tower (mage/Shrine upgrade target). Embassy + Market reuse the
+    //    pre-existing enum members above. Appended → existing values unchanged. ──
+    MagicTower,
     None = 255,
 }
 
@@ -55,11 +61,16 @@ public static class BuildingCatalog
     {
         BuildingKind.Market, BuildingKind.Housing, BuildingKind.Walls, BuildingKind.Tavern,
         BuildingKind.Smithy, BuildingKind.Shrine, BuildingKind.Barracks, BuildingKind.Apothecary,
+        BuildingKind.Library,   // R5 — universal research-speed building (counted by GameManager.CountBuildings)
+        // R5 Stage 2 — research-gated builds (OFFERED here, but GameManager.CanBuildBuilding + the UI
+        // build list HIDE them until their unlock node is researched, via GameManager.IsBuildingUnlocked).
+        BuildingKind.MagicTower, BuildingKind.Embassy,
     };
     static readonly BuildingKind[] CapitalOnly =
     {
         BuildingKind.RoyalPalace, BuildingKind.RoyalBarracks, BuildingKind.GrandArena,
         BuildingKind.RoyalLibrary, BuildingKind.AdventurersTavern, BuildingKind.RoyalForge,
+        BuildingKind.University,   // R5 — capital-only; tier-3 gate enforced in GameManager.CanBuildBuilding
     };
 
     // index = each entry keyed by (Kind, Level) in the dictionary; All preserves table order.
@@ -143,6 +154,42 @@ public static class BuildingCatalog
         // RoyalForge (STUB equipment — no effect now) — maxL1
         B(BuildingKind.RoyalForge,1,"Royal Forge","equipment (soon)","Masterwork smithing. (equipment in a later update)",
           0,100,150,60,0, 26f,  0,0,0,0,0, 0f, false,0f),
+
+        // ── R5 RESEARCH LAYER ─────────────────────────────────────────────────────────
+        // University (capital-only, tier≥3) — maxL4. Its LEVEL gates research depth (UniLevelReq on
+        // ResearchCatalog nodes) and the Economy builder-slot curve. Small Mana/tick like a library.
+        // ⟨calibrate⟩ costs rise in Gold+Stone+Mana per level.
+        B(BuildingKind.University,1,"University","research L1","A hall of learning — unlocks the research tree.",
+          0,100,150,120,40, 24f,  0,0,1,0,0, 0f, false,0f),
+        B(BuildingKind.University,2,"University","research L2","Lecture halls and a growing archive.",
+          0,120,200,200,80, 24f,  0,0,1,0,0, 0f, false,0f),
+        B(BuildingKind.University,3,"University","research L3","A renowned seat of scholarship.",
+          0,160,280,320,140, 24f,  0,0,2,0,0, 0f, false,0f),
+        B(BuildingKind.University,4,"University","research L4","The realm's foremost academy.",
+          0,220,380,500,220, 24f,  0,0,2,0,0, 0f, false,0f),
+        // L5 — reachable only at a tier-5 capital; gates the top Roads tier (dev_road5 needs Uni L5).
+        B(BuildingKind.University,5,"University","research L5","The grandest academy in the known world.",
+          0,300,500,750,320, 24f,  0,0,3,0,0, 0f, false,0f),
+
+        // Library (universal) — maxL2. Cheap +1 mana/tick; each built Library speeds research
+        // (counted by GameManager.CountBuildings(Library) → libMult, no modifier field needed).
+        B(BuildingKind.Library,1,"Library","+1 mana · faster research","Scholars at study speed your research.",
+          0,60,40,40,0, 16f,  0,0,1,0,0, 0f, false,0f),
+        B(BuildingKind.Library,2,"Library","+1 mana · faster research","A greater library and reading rooms.",
+          0,100,70,80,20, 24f,  0,0,1,0,0, 0f, false,0f),
+
+        // ── R5 STAGE 2 (Development — research-gated builds) ────────────────────────────
+        // Magic Tower (universal) — the mage/Shrine UPGRADE TARGET: strong Mana income. maxL2.
+        // Unbuildable until the "Arcane Order" (dev_magictower) node is researched (unlock gate).
+        B(BuildingKind.MagicTower,1,"Magic Tower","+3 mana/t","A tower of mages channelling raw mana.",
+          0,60,100,60,40, 24f,  0,0,3,0,0, 0f, false,0f),
+        B(BuildingKind.MagicTower,2,"Magic Tower","+5 mana/t","A spire of archmages; mana wells up.",
+          0,100,160,120,80, 24f,  0,0,5,0,0, 0f, false,0f),
+
+        // Embassy (universal) — Alliances building. Functional placeholder: a modest +2 gold/tick now;
+        // full diplomacy ships in a later update. Unbuildable until "Embassy" (dev_alliance) is researched.
+        B(BuildingKind.Embassy,1,"Embassy","+2 gold · alliances (soon)","Seat of envoys. (diplomacy in a later update)",
+          0,80,60,60,0, 24f,  2,0,0,0,0, 0f, false,0f),
     };
 
     // (Kind, Level) → def, plus the per-kind max level, built once from the table.

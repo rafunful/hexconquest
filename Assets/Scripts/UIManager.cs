@@ -67,6 +67,26 @@ public class UIManager : MonoBehaviour
     private GameObject _settleContent;   // scroll content body items are parented here
     private readonly Dictionary<string,bool> _settleCollapse = new Dictionary<string,bool>(); // group key → collapsed (reset on new selection)
 
+    // ── R5: research / tech-tree panel (3 tabs, parchment-styled; opened from a built University) ──
+    private GameObject _researchPanel;
+    private Text       _researchTitle;
+    private Text       _researchSlotsTxt;     // "Slots: used/max" + active-research header line
+    private GameObject _researchContent;      // scroll content body items parented here
+    private readonly Button[] _researchTabBtns = new Button[3];
+    private ResearchTab _researchTab = ResearchTab.Military;
+    private readonly List<GameObject> _researchBodyGOs = new List<GameObject>();
+    private int _hudSlots = 1;                 // army-slot count the command strip was last built for
+
+    // ── R5 Stage 2 — Development HUD (roads indicator + on-map exchange) ──
+    private GameObject _roadChip;              // "Roads · Tier N" badge (shown once a Roads node is researched)
+    private Text       _roadChipTxt;
+    private Button     _exchangeIconBtn;       // opens the resource-exchange panel (shown once dev_market done)
+    private GameObject _exchangePanel;         // the parchment exchange window
+    private Text       _exchangeFromTxt, _exchangeToTxt, _exchangeAmtTxt, _exchangeYieldTxt;
+    private Button     _exchangeDoBtn;
+    private int        _exFrom = 3, _exTo = 0, _exAmt = 10;   // default: Gold → Food, 10
+    private static readonly string[] s_resNames = { "Food", "Wood", "Stone", "Gold", "Mana", "Metal" };
+
     // Wall card sub-elements (capital only; rebuilt as part of the scroll body)
     private Button _wallBuildBtn;
     private Text   _wallCountdownTxt;
@@ -171,6 +191,9 @@ public class UIManager : MonoBehaviour
         BuildSettlementPopup();
         BuildArmyHUD();
         BuildArmyMenu();
+        BuildResearchPanel();
+        BuildDevHud();
+        BuildExchangePanel();
         BuildHoverLabel();
         BuildConfirmBox();
         BuildCapitalPrompt();
@@ -185,6 +208,11 @@ public class UIManager : MonoBehaviour
         _capitalPrompt.SetActive(false);
         _foundCapBtn .gameObject.SetActive(false);
         _armyMenu    .SetActive(false);
+        _researchPanel.SetActive(false);
+        _exchangePanel.SetActive(false);
+        // Dev HUD chips stay hidden until their research is done (RefreshDevHud drives visibility).
+        if (_roadChip != null)        _roadChip.SetActive(false);
+        if (_exchangeIconBtn != null) _exchangeIconBtn.gameObject.SetActive(false);
         // Army HUD + action bar stay hidden until the capital is founded (new start-flow).
         _armyHUD     .SetActive(false);
     }
@@ -201,6 +229,7 @@ public class UIManager : MonoBehaviour
         gm.OnTerritoryOccupied    += _onTerritoryOccupied;
         gm.OnArmySelected         += RefreshArmyHUD;
         gm.OnArmiesChanged        += OnArmiesChanged;
+        gm.OnResearchChanged      += OnResearchChanged;
         gm.OnOwnedHexClicked      += OnOwnedHexClicked;
         gm.OnSettlementChanged    += OnSettlementChanged;
         gm.OnBuildingsChanged     += OnBuildingsChanged;
@@ -222,6 +251,7 @@ public class UIManager : MonoBehaviour
         UpdatePopulationDisplay(gm.People, gm.PopCap, gm.ArmyCap);
         RefreshArmyHUD(0);  // Army 0 is selected at start
         RefreshArmyHUDVisibility();   // hidden until an army-with-men or a Barracks exists
+        RefreshDevHud();    // dev HUD chips reflect any already-researched roads / market (none at start)
     }
 
     void OnDestroy()
@@ -236,6 +266,7 @@ public class UIManager : MonoBehaviour
         gm.OnWallStateChanged     -= OnWallStateChanged;
         gm.OnArmySelected         -= RefreshArmyHUD;
         gm.OnArmiesChanged        -= OnArmiesChanged;
+        gm.OnResearchChanged      -= OnResearchChanged;
         gm.OnOwnedHexClicked      -= OnOwnedHexClicked;
         gm.OnSettlementChanged    -= OnSettlementChanged;
         gm.OnBuildingsChanged     -= OnBuildingsChanged;
@@ -451,6 +482,10 @@ public class UIManager : MonoBehaviour
         if (_settlePopup != null && _settlePopup.activeSelf && _settleTile != null
             && _settleShownState == SlotState.Built)
             PopulateSettlement(_settleTile);
+        // R5 — Gold/Mana change every tick; refresh tech-tree affordability so buttons aren't stale.
+        if (_researchPanel != null && _researchPanel.activeSelf) PopulateResearch();
+        // R5 Stage 2 — keep the open exchange panel's affordability / yield current as stocks change.
+        if (_exchangePanel != null && _exchangePanel.activeSelf) PopulateExchange();
     }
 
     void OnWallStateChanged(GameManager.WallState state, int countdown)
@@ -1028,13 +1063,25 @@ public class UIManager : MonoBehaviour
                         _settleBodyGOs.Add(ub.gameObject);
                         y -= 36f;
                     }
+
+                    // R5 — a built University is the door to the research tech tree.
+                    if (b.Kind == BuildingKind.University && b.State == SlotState.Built)
+                    {
+                        var resBtn = NewBtn(_settleContent, "Research", 14,
+                            V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0, y), V2(200, 30),
+                            ParchmentTheme.Gilt);
+                        resBtn.onClick.AddListener(OpenResearch);
+                        _settleBodyGOs.Add(resBtn.gameObject);
+                        y -= 38f;
+                    }
                 }
         }
 
         // ── Build group (kinds not yet present) ──────────────────────────────
+        // R5 Stage 2 — research-gated kinds (Magic Tower / Embassy) are HIDDEN until unlocked.
         bool anyToAdd = false;
         for (int i = 0; i < avail.Count; i++)
-            if (tile.GetBuilding(avail[i]) == null) { anyToAdd = true; break; }
+            if (tile.GetBuilding(avail[i]) == null && gm.IsBuildingUnlocked(avail[i])) { anyToAdd = true; break; }
 
         if (anyToAdd)
         {
@@ -1044,13 +1091,20 @@ public class UIManager : MonoBehaviour
                 {
                     var kind = avail[i];
                     if (tile.GetBuilding(kind) != null) continue;
+                    if (!gm.IsBuildingUnlocked(kind)) continue;   // research-gated, not yet unlocked
                     var d = BuildingCatalog.Get(kind, 1);
 
                     y = AddStatLine($"{d.DisplayName}  ·  {BuildCostString(d)}  ·  {Mathf.RoundToInt(d.BuildSeconds)}s", y,
                                     new Color(0.80f,0.82f,0.70f));
 
                     bool canB = gm.CanBuildBuilding(tile, kind);
-                    var bb = NewBtn(_settleContent, $"Build {d.DisplayName}", 13,
+                    // R5 — surface the concurrent-build limiter ("build slots full") as a disabled-button
+                    // reason, matching the "Requires tier N" pattern above.
+                    bool slotsFull = !canB && gm.AtBuildLimit;
+                    string buildLbl = slotsFull
+                        ? $"Build slots full ({gm.ActiveBuilds}/{gm.BuildLimit})"
+                        : $"Build {d.DisplayName}";
+                    var bb = NewBtn(_settleContent, buildLbl, 13,
                         V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0, y), V2(248, 30),
                         canB ? new Color(0.22f,0.34f,0.46f) : new Color(0.30f,0.30f,0.30f));
                     bb.interactable = canB;
@@ -1676,6 +1730,7 @@ public class UIManager : MonoBehaviour
 
         var gm0 = GameManager.Instance;
         int slots = gm0 != null ? gm0.ArmySlots : 1;
+        _hudSlots = slots;   // R5 — remember the slot count this strip was built for (rebuild trigger)
 
         // Layout metrics — left→right.
         const float pad = 10f, h = 64f;
@@ -1856,10 +1911,367 @@ public class UIManager : MonoBehaviour
 
     void OnArmiesChanged()
     {
+        // R5 — when research raises ArmySlots, the command strip + Army-target toggles were built for
+        // the OLD slot count, so the newly-unlocked army has no selector chip / HUD button. Rebuild
+        // them so the new army is selectable (the recruit/HUD auditor flagged this deferred gap).
+        int slots = GameManager.Instance != null ? GameManager.Instance.ArmySlots : 1;
+        if (slots != _hudSlots) RebuildArmyHUD();
+
         if (_armyMenu != null && _armyMenu.activeSelf) PopulateArmyMenu();
         UpdatePopulationDisplay(GameManager.Instance.People, GameManager.Instance.PopCap,
                                 GameManager.Instance.ArmyCap);
         RefreshArmyHUDVisibility();   // army may have gained/lost its last men
+    }
+
+    /// <summary>Tears down and rebuilds the army command strip + army-management menu so they reflect
+    /// the current ArmySlots count (chips/toggles for every unlocked army). Re-applies visibility +
+    /// active highlight. Null-guarded; safe to call any time after the initial build.</summary>
+    void RebuildArmyHUD()
+    {
+        var gm = GameManager.Instance;
+        bool menuWasOpen = _armyMenu != null && _armyMenu.activeSelf;
+
+        if (_armyHUD != null) Destroy(_armyHUD);
+        for (int i = 0; i < _armyBtns.Length; i++) _armyBtns[i] = null;
+        BuildArmyHUD();   // rebuilds the strip for the current slot count (sets _armyHUD/_actionBar)
+
+        if (_armyMenu != null) Destroy(_armyMenu);
+        for (int i = 0; i < _menuArmyBtns.Length; i++) _menuArmyBtns[i] = null;
+        BuildArmyMenu();
+
+        _hudSlots = gm != null ? gm.ArmySlots : 1;
+        if (_btnTooltip != null) _btnTooltip.SetActive(false);   // fresh strip's tooltip starts hidden
+
+        // Re-apply state the fresh objects don't know about yet.
+        _armyMenu.SetActive(menuWasOpen);
+        if (menuWasOpen) PopulateArmyMenu();
+        int active = gm != null ? gm.ActiveArmyIndex : 0;
+        RefreshArmyHUD(active);
+        RefreshArmyHUDVisibility();
+    }
+
+    void OnResearchChanged()
+    {
+        if (_researchPanel != null && _researchPanel.activeSelf) PopulateResearch();
+        RefreshDevHud();   // a finished Roads / Trade-Charter node may reveal the dev HUD chips
+    }
+
+    // ════════════════════════════════════════════════════════════════════════════
+    // R5 — Research / tech-tree panel (3 tabs; opened from a built University)
+    // ════════════════════════════════════════════════════════════════════════════
+
+    static readonly ResearchTab[] ResearchTabs =
+        { ResearchTab.Military, ResearchTab.Economy, ResearchTab.Development };
+
+    void BuildResearchPanel()
+    {
+        var panel = NewPanel(_canvas.gameObject, "ResearchPanel",
+            V2(0.5f,0.5f), V2(0.5f,0.5f), V2(0.5f,0.5f),
+            V2(0,0), V2(640,560), new Color(0.07f,0.10f,0.17f,0.97f));
+        ParchmentTheme.StylePanel(panel, false);   // paper + ink keyline (NOT the ornate hero frame)
+        _researchPanel = panel;
+
+        var x = NewBtn(panel, "X", 18,
+            V2(0,1), V2(0,1), V2(0,1), V2(10,-10), V2(30,30), new Color(0.40f,0.10f,0.10f));
+        x.onClick.AddListener(() => _researchPanel.SetActive(false));
+
+        _researchTitle = NewTxt(panel, "Research", 24, FontStyle.Bold, TextAnchor.MiddleCenter,
+            V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0,-28), V2(560,32));
+
+        _researchSlotsTxt = NewTxt(panel, "", 15, FontStyle.Normal, TextAnchor.MiddleCenter,
+            V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0,-60), V2(580,24));
+        _researchSlotsTxt.color = ParchmentTheme.InkDim;
+
+        // Tab strip (Military / Economy / Development) — active = Gilt, others = neutral.
+        string[] labels = { "Military", "Economy", "Development" };
+        const float tabW = 180f, tabGap = 8f;
+        float startX = -(tabW * 1.5f + tabGap);   // 3 tabs centered
+        for (int i = 0; i < 3; i++)
+        {
+            int ti = i;
+            float tx = startX + i * (tabW + tabGap) + tabW * 0.5f;
+            _researchTabBtns[i] = NewBtn(panel, labels[i], 16,
+                V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(tx,-92), V2(tabW,32),
+                new Color(0.20f,0.30f,0.45f));
+            _researchTabBtns[i].onClick.AddListener(() => { _researchTab = ResearchTabs[ti]; PopulateResearch(); });
+        }
+
+        // Scrollable node area below the tab strip (top inset clears title+slots+tab row).
+        _researchContent = MakeScroll(panel, 134f, 16f, 10f);
+    }
+
+    /// <summary>Open the tech tree (called from the University settlement row). No-op without a University.</summary>
+    void OpenResearch()
+    {
+        if (_researchPanel == null) return;
+        var gm = GameManager.Instance;
+        if (gm == null || !gm.HasUniversity) return;
+        PopulateResearch();
+        if (!_researchPanel.activeSelf) PopIn(_researchPanel);
+    }
+
+    void PopulateResearch()
+    {
+        foreach (var go in _researchBodyGOs) if (go != null) Destroy(go);
+        _researchBodyGOs.Clear();
+
+        var gm = GameManager.Instance;
+        if (gm == null) return;
+
+        _researchTitle.text   = $"Research — University L{gm.UniversityLevel}";
+        var r = gm.Research;
+        string active = "";
+        if (r.InProgress.Count > 0)
+        {
+            var names = new List<string>();
+            foreach (var a in r.InProgress)
+                names.Add($"{ResearchCatalog.Get(a.Id).DisplayName} {Mathf.CeilToInt(a.Remaining)}s");
+            active = "Researching: " + string.Join(",  ", names) + "    ";
+        }
+        _researchSlotsTxt.text = $"{active}Slots: {r.InProgress.Count}/{r.ResearchSlots}";
+
+        // Tab highlight — active tab = Gilt face, others neutral.
+        for (int i = 0; i < 3; i++)
+        {
+            if (_researchTabBtns[i] == null) continue;
+            bool on = ResearchTabs[i] == _researchTab;
+            var col = on ? ParchmentTheme.Gilt : ParchmentTheme.PaperEdge;
+            var img = _researchTabBtns[i].GetComponent<Image>();
+            if (img != null) img.color = col;
+            var cb = _researchTabBtns[i].colors;
+            cb.normalColor = col; cb.highlightedColor = Color.Lerp(col, Color.white, 0.18f);
+            _researchTabBtns[i].colors = cb;
+        }
+
+        float y = -6f;
+        foreach (var node in ResearchCatalog.ByTab(_researchTab))
+            y = AddResearchRow(node, y);
+
+        var rt = _researchContent.GetComponent<RectTransform>();
+        rt.sizeDelta = new Vector2(0, Mathf.Max(10f, -y + 10f));
+    }
+
+    float AddResearchRow(ResearchNodeDef node, float y)
+    {
+        var gm = GameManager.Instance;
+        string id = node.Id;
+        bool done   = gm.Research.IsDone(id);
+        var  act    = gm.Research.Find(id);
+
+        // Header: name · effect tag.
+        var head = NewTxt(_researchContent, $"{node.DisplayName}  ·  {node.ShortTag}", 16,
+            FontStyle.Bold, TextAnchor.MiddleLeft, V2(0,1), V2(0,1), V2(0,1), V2(14, y), V2(600, 24));
+        head.color = done ? ParchmentTheme.Forest : ParchmentTheme.InkPrimary;
+        _researchBodyGOs.Add(head.gameObject);
+        y -= 26f;
+
+        // Description (dim).
+        var desc = NewTxt(_researchContent, node.Description, 13, FontStyle.Normal, TextAnchor.MiddleLeft,
+            V2(0,1), V2(0,1), V2(0,1), V2(16, y), V2(600, 20));
+        desc.color = ParchmentTheme.InkDim;
+        _researchBodyGOs.Add(desc.gameObject);
+        y -= 24f;
+
+        // State control row.
+        if (done)
+        {
+            var t = NewTxt(_researchContent, "✓ Researched", 14, FontStyle.Bold, TextAnchor.MiddleLeft,
+                V2(0,1), V2(0,1), V2(0,1), V2(16, y), V2(300, 22));
+            t.color = ParchmentTheme.Forest;
+            _researchBodyGOs.Add(t.gameObject);
+            y -= 30f;
+        }
+        else if (act != null)
+        {
+            var t = NewTxt(_researchContent, $"Researching…  {Mathf.CeilToInt(act.Remaining)}s", 14,
+                FontStyle.Bold, TextAnchor.MiddleLeft, V2(0,1), V2(0,1), V2(0,1), V2(16, y), V2(300, 22));
+            t.color = ParchmentTheme.InkBody;
+            _researchBodyGOs.Add(t.gameObject);
+            // thin progress bar
+            var bg = NewPanel(_researchContent, "RBarBg", V2(0,1), V2(0,1), V2(0,1),
+                V2(320, y - 4), V2(260, 8), new Color(0,0,0,0.3f));
+            var bgImg = bg.GetComponent<Image>(); if (bgImg != null) bgImg.color = ParchmentTheme.InsetDeep;
+            _researchBodyGOs.Add(bg);
+            float ratio = act.Total > 0f ? Mathf.Clamp01(1f - act.Remaining / act.Total) : 0f;
+            var fill = NewPanel(_researchContent, "RBarFill", V2(0,1), V2(0,1), V2(0,1),
+                V2(320, y - 4), V2(260 * ratio, 8), ParchmentTheme.Gilt);
+            var fImg = fill.GetComponent<Image>(); if (fImg != null) fImg.color = ParchmentTheme.Gilt;
+            _researchBodyGOs.Add(fill);
+            y -= 30f;
+        }
+        else
+        {
+            gm.ResearchCost(id, out int g, out int m);
+            string costStr = m > 0 ? $"{g}G  {m}M" : $"{g}G";
+            bool can = gm.CanResearch(id);
+            if (can)
+            {
+                var btn = NewBtn(_researchContent, $"Research   ({costStr})", 14,
+                    V2(0,1), V2(0,1), V2(0,1), V2(16, y), V2(280, 28), ParchmentTheme.Forest);
+                string id_ = id;
+                btn.onClick.AddListener(() => { if (GameManager.Instance.CanResearch(id_)) GameManager.Instance.StartResearch(id_); });
+                _researchBodyGOs.Add(btn.gameObject);
+            }
+            else
+            {
+                string reason = gm.ResearchBlockedReason(id);
+                var btn = NewBtn(_researchContent, reason, 13,
+                    V2(0,1), V2(0,1), V2(0,1), V2(16, y), V2(300, 28), new Color(0.30f,0.30f,0.30f));
+                btn.interactable = false;
+                _researchBodyGOs.Add(btn.gameObject);
+            }
+            y -= 32f;
+        }
+
+        // divider
+        var dv = NewPanel(_researchContent, "RDiv", V2(0,1), V2(0,1), V2(0,1),
+            V2(14, y), V2(600, 1), new Color(0.65f,0.52f,0.20f,0.4f));
+        var dImg = dv.GetComponent<Image>(); if (dImg != null) dImg.color = new Color(ParchmentTheme.FrameKeyline.r, ParchmentTheme.FrameKeyline.g, ParchmentTheme.FrameKeyline.b, 0.35f);
+        _researchBodyGOs.Add(dv);
+        return y - 12f;
+    }
+
+    // ════════════════════════════════════════════════════════════════════════════
+    // R5 Stage 2 — Development HUD: roads indicator + on-map resource exchange
+    // ════════════════════════════════════════════════════════════════════════════
+
+    // ROAD ON-MAP RENDERING NOTE: per-tile road meshes/overlays would mean a GameObject per owned hex
+    // and a refresh on every ownership change, and risks regressing the carefully shared-material
+    // territory rendering. Per the brief's allowance ("a simpler global indicator if per-tile rendering
+    // is heavy"), roads are surfaced as a lightweight global HUD chip (zero per-tile cost) + the live
+    // stat bonuses (faster army travel, road gold). It reads clearly and can't tank perf.
+    void BuildDevHud()
+    {
+        // Roads chip — top-right, just under the resource window (hidden until a Roads node is researched).
+        _roadChip = NewPanel(_canvas.gameObject, "RoadChip",
+            V2(1,1), V2(1,1), V2(1,1), V2(-14,-150), V2(220,28), new Color(0,0,0,0.92f));
+        AddPanelOutline(_roadChip, ParchmentTheme.FrameKeyline);
+        _roadChipTxt = NewTxt(_roadChip, "Roads", 14, FontStyle.Bold, TextAnchor.MiddleCenter,
+            V2(0,0), V2(1,1), V2(0.5f,0.5f), V2(0,0), V2(0,0));
+        _roadChip.SetActive(false);
+
+        // Exchange icon button — opens the on-map resource exchange (hidden until dev_market is researched).
+        _exchangeIconBtn = NewBtn(_canvas.gameObject, "Exchange", 14,
+            V2(1,1), V2(1,1), V2(1,1), V2(-14,-184), V2(170,30), ParchmentTheme.Gilt);
+        _exchangeIconBtn.onClick.AddListener(OpenExchange);
+        _exchangeIconBtn.gameObject.SetActive(false);
+    }
+
+    void RefreshDevHud()
+    {
+        var gm = GameManager.Instance;
+        if (gm == null) return;
+        bool roads = gm.RoadTier > 0;
+        if (_roadChip != null)
+        {
+            _roadChip.SetActive(roads);
+            if (roads && _roadChipTxt != null)
+            {
+                int pct = Mathf.RoundToInt((gm.RoadMoveMult - 1f) * 100f);
+                _roadChipTxt.text = $"Roads · Tier {gm.RoadTier}   +{pct}% move   +{GameManager.RoadGoldFor(gm.RoadTier)}g/t";
+            }
+        }
+        if (_exchangeIconBtn != null)
+            _exchangeIconBtn.gameObject.SetActive(gm.MarketUnlocked);
+    }
+
+    void BuildExchangePanel()
+    {
+        var panel = NewPanel(_canvas.gameObject, "ExchangePanel",
+            V2(0.5f,0.5f), V2(0.5f,0.5f), V2(0.5f,0.5f),
+            V2(0,0), V2(440,360), new Color(0.07f,0.10f,0.17f,0.97f));
+        ParchmentTheme.StylePanel(panel, false);
+        _exchangePanel = panel;
+
+        var x = NewBtn(panel, "X", 18,
+            V2(0,1), V2(0,1), V2(0,1), V2(10,-10), V2(30,30), new Color(0.40f,0.10f,0.10f));
+        x.onClick.AddListener(() => _exchangePanel.SetActive(false));
+
+        NewTxt(panel, "Resource Exchange", 22, FontStyle.Bold, TextAnchor.MiddleCenter,
+            V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0,-28), V2(380,30));
+        var rate = NewTxt(panel, $"Rate  {GameManager.EXCHANGE_RATE} : 1", 14, FontStyle.Normal,
+            TextAnchor.MiddleCenter, V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0,-56), V2(380,20));
+        rate.color = ParchmentTheme.InkDim;
+
+        // GIVE row — a clickable label cycling the source resource.
+        NewTxt(panel, "Give", 15, FontStyle.Bold, TextAnchor.MiddleLeft,
+            V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(-150,-92), V2(80,30));
+        var giveBtn = NewBtn(panel, "Gold", 15, V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f),
+            V2(60,-92), V2(180,30), new Color(0.22f,0.34f,0.46f));
+        _exchangeFromTxt = giveBtn.GetComponentInChildren<Text>();
+        giveBtn.onClick.AddListener(() => { _exFrom = (_exFrom + 1) % 6; PopulateExchange(); });
+
+        // RECEIVE row — a clickable label cycling the target resource.
+        NewTxt(panel, "Receive", 15, FontStyle.Bold, TextAnchor.MiddleLeft,
+            V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(-150,-128), V2(80,30));
+        var recvBtn = NewBtn(panel, "Food", 15, V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f),
+            V2(60,-128), V2(180,30), new Color(0.22f,0.34f,0.46f));
+        _exchangeToTxt = recvBtn.GetComponentInChildren<Text>();
+        recvBtn.onClick.AddListener(() => { _exTo = (_exTo + 1) % 6; PopulateExchange(); });
+
+        // AMOUNT row — −10 / value / +10 steppers + Max.
+        var minus = NewBtn(panel, "−10", 16, V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f),
+            V2(-150,-172), V2(56,32), new Color(0.30f,0.30f,0.30f));
+        minus.onClick.AddListener(() => { _exAmt = Mathf.Max(0, _exAmt - 10); PopulateExchange(); });
+        _exchangeAmtTxt = NewTxt(panel, "10", 20, FontStyle.Bold, TextAnchor.MiddleCenter,
+            V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(-40,-172), V2(100,32));
+        var plus = NewBtn(panel, "+10", 16, V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f),
+            V2(70,-172), V2(56,32), new Color(0.30f,0.30f,0.30f));
+        plus.onClick.AddListener(() => { _exAmt += 10; PopulateExchange(); });
+        var maxBtn = NewBtn(panel, "Max", 15, V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f),
+            V2(150,-172), V2(56,32), new Color(0.22f,0.34f,0.46f));
+        maxBtn.onClick.AddListener(() =>
+        {
+            var g = GameManager.Instance;
+            if (g != null) _exAmt = g.ExchangeMaxSpend(_exFrom);
+            PopulateExchange();
+        });
+
+        // YIELD readout.
+        _exchangeYieldTxt = NewTxt(panel, "", 16, FontStyle.Bold, TextAnchor.MiddleCenter,
+            V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0,-212), V2(380,26));
+
+        // EXCHANGE confirm.
+        _exchangeDoBtn = NewBtn(panel, "Exchange", 18, V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f),
+            V2(0,-256), V2(240,38), ParchmentTheme.Forest);
+        _exchangeDoBtn.onClick.AddListener(() =>
+        {
+            var g = GameManager.Instance;
+            if (g != null) g.DoExchange(_exFrom, _exTo, _exAmt);
+            PopulateExchange();
+        });
+
+        panel.SetActive(false);
+    }
+
+    void OpenExchange()
+    {
+        var gm = GameManager.Instance;
+        if (_exchangePanel == null || gm == null || !gm.MarketUnlocked) return;
+        PopulateExchange();
+        if (!_exchangePanel.activeSelf) PopIn(_exchangePanel);
+    }
+
+    void PopulateExchange()
+    {
+        var gm = GameManager.Instance;
+        if (gm == null) return;
+        if (_exchangeFromTxt != null) _exchangeFromTxt.text = s_resNames[_exFrom];
+        if (_exchangeToTxt   != null) _exchangeToTxt.text   = s_resNames[_exTo];
+        if (_exchangeAmtTxt  != null) _exchangeAmtTxt.text  = _exAmt.ToString();
+
+        int yield = gm.ExchangeYield(_exFrom, _exTo, _exAmt);
+        bool can  = gm.CanExchange(_exFrom, _exTo, _exAmt);
+        if (_exchangeYieldTxt != null)
+        {
+            if (_exFrom == _exTo)
+                { _exchangeYieldTxt.text = "Pick two different resources"; _exchangeYieldTxt.color = ParchmentTheme.InkDim; }
+            else if (!can && gm.GetResourceAmount(_exFrom) < _exAmt)
+                { _exchangeYieldTxt.text = $"Not enough {s_resNames[_exFrom]} (have {gm.GetResourceAmount(_exFrom)})"; _exchangeYieldTxt.color = ParchmentTheme.TextInk(new Color(0.95f,0.35f,0.30f)); }
+            else
+                { _exchangeYieldTxt.text = $"Receive  {yield}  {s_resNames[_exTo]}"; _exchangeYieldTxt.color = ParchmentTheme.InkPrimary; }
+        }
+        if (_exchangeDoBtn != null) _exchangeDoBtn.interactable = can;
     }
 
     void PopulateArmyMenu()
@@ -2721,6 +3133,9 @@ public class UIManager : MonoBehaviour
 
     void BuildActionIcons()
     {
+        // Idempotent: the icon sprites/textures never change, so reuse them across HUD rebuilds
+        // (RebuildArmyHUD runs on each army-slot unlock) instead of leaking the previous natives.
+        if (_icnMove != null) return;
         _icnMove      = MakeIcon(DrawArrow);
         _icnCamp      = MakeIcon(DrawTent);
         _icnDismantle = MakeIcon(DrawX);

@@ -121,9 +121,22 @@ unless asked. For UX/UI work, research a better/more-intuitive/better-looking ap
    command strip** (need a Barracks built; fiddly to reach via cliclick) — but they reuse the identical
    verified keyline styling + the audit-fixed row text, so high-confidence. TerritoryInspector/Battle
    banners deliberately kept dark scrim (sit over live 3D). Procedural icon glyphs kept as-is.
-4. **R5 research layer:** University + Library buildings; research engine (5s, 1→2 slots, Efficiency,
-   empire tax); 3-tab tech-tree UI (parchment-styled); wire Military→SetArmySlots, Economy→production%
-   + builder-slot recap, Development→projects (roads/alliances/mage-tower/market exchange).
+4. ✅ **R5 research layer — DONE + audited (both stages), compile 0, NOT committed.** Built per
+   docs/P_CORE_R5_BUILD_PLAN_research.md + the 4 LOCKED user decisions (★ block in that doc). New
+   `ResearchCatalog.cs` (node table) + `ResearchState.cs`; engine in GameManager (ResearchCoroutine,
+   CompleteResearch dispatch, gentle empire-tax ×[1,2], Library speed-up, Efficiency cut), University
+   (capital tier≥3, L1–L5) + Library + MagicTower + Embassy buildings, RealmSim.ProdMult[6]/RoadGoldBonus,
+   3-tab parchment tech-tree UI + Research button on University + on-map exchange panel + roads HUD chip.
+   **Decisions:** (a) builder slot = CONCURRENT-build limiter 1→2→3 (BuildingSlotCap stays int.MaxValue,
+   R3 keeps 7 plots); (b) Military = 4 nodes army-slots 2-5 @ UniL1-L4; (c) empire-tax gentle +5%/cap 2×;
+   (d) Development FULL (5-tier roads w/ move+gold, MagicTower, Embassy, Market exchange). Stage-1 audit:
+   no HIGH, fixed MED (Efficiency now cuts settlement build time) + 2 LOW (cancel frees build slot, icon
+   leak). Stage-2 audit: exchange/roads/gating all PASS, fixed 1 MED (University UPGRADE no longer wipes
+   in-flight research — guard now keys off UniversityExists not level). KNOWN: roads = global HUD chip
+   not per-tile meshes (perf/risk; note for later); base Market building intentionally ungated (dev_market
+   unlocks the EXCHANGE, not the building); army-slot UI rebuild on SetArmySlots wired (closes a TODO-#2
+   research-gated LOW). NOT live-driven in-game (needs a University built; deep to reach via cliclick) —
+   engine heavily audited + UI reuses the live-verified parchment path.
 5. **Unit Upgrades screen** (off-tree, per-unit % tracks, Gold-funded).
 6. **Dead-code & artifact cleanup** (user asked): remove genuinely-dead/vestigial code & files —
    candidates: `SettleKind.Mine`+TMine table (Mine is now a StructureKind), `AssignBiomeResources`
