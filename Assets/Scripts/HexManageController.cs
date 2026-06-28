@@ -329,7 +329,7 @@ public class HexManageController : MonoBehaviour
             if (s != null && s.State == SlotState.UnderConstruction)
             {
                 lbl.text  = $"{Mathf.CeilToInt(Mathf.Max(0f, s.TimeRemaining))}s";
-                lbl.color = new Color(1f, 0.92f, 0.55f);
+                lbl.color = ParchmentTheme.TextInk(new Color(1f, 0.92f, 0.55f));
             }
             else lbl.text = "";
         }
@@ -528,7 +528,7 @@ public class HexManageController : MonoBehaviour
             new Vector2(0,1), new Vector2(1,1), new Vector2(0.5f,1f),
             new Vector2(0, y), new Vector2(-8f, 32f), new Color(0.34f,0.24f,0.13f));
         var lbl = go.transform.GetChild(0).GetComponent<Text>();
-        lbl.alignment = TextAnchor.MiddleLeft; lbl.color = new Color(0.96f,0.91f,0.78f);
+        lbl.alignment = TextAnchor.MiddleLeft; lbl.color = ParchmentTheme.TextInk(new Color(0.96f,0.91f,0.78f));
         string k = key; bool was = collapsed;
         go.GetComponent<Button>().onClick.AddListener(() => { _menuCollapse[k] = !was; RebuildMenuBody(); });
         return y - 38f;
@@ -753,7 +753,7 @@ public class HexManageController : MonoBehaviour
             var fillGO = MkPanel(barBg, "Fill", new Vector2(0,0), new Vector2(0,1), new Vector2(0,0.5f),
                 new Vector2(0f,0f), new Vector2(0f,0f), new Color(0.30f,0.65f,0.30f));
             _progressFill = fillGO.GetComponent<Image>();
-            _progressTxt  = MkLabel(barBg, "", 13, FontStyle.Bold, TextAnchor.MiddleCenter, Color.white);
+            _progressTxt  = MkLabel(barBg, "", 13, FontStyle.Bold, TextAnchor.MiddleCenter, ParchmentTheme.InkPrimary);
 
             var cancel = MkButton(_infoPopup, "CANCEL BUILD", 15,
                 new Vector2(0.5f,0), new Vector2(0.5f,0), new Vector2(0.5f,0),
@@ -839,7 +839,13 @@ public class HexManageController : MonoBehaviour
         var rt = go.AddComponent<RectTransform>();
         rt.anchorMin = aMin; rt.anchorMax = aMax; rt.pivot = pivot;
         rt.anchoredPosition = pos; rt.sizeDelta = size;
-        go.AddComponent<Image>().color = col;
+        var pimg = go.AddComponent<Image>();
+        // Parchment theme: paper background; legacy navy `col` becomes an alpha hint.
+        var pbg = ParchmentTheme.PaperBg;
+        if (pbg != null) { pimg.sprite = pbg; pimg.type = Image.Type.Simple; }
+        pimg.color = new Color(ParchmentTheme.PaperFill.r, ParchmentTheme.PaperFill.g,
+                               ParchmentTheme.PaperFill.b,
+                               col.a <= 0f ? 1f : Mathf.Max(col.a, 0.90f));
         return go;
     }
 
@@ -862,14 +868,22 @@ public class HexManageController : MonoBehaviour
         var rt = go.AddComponent<RectTransform>();
         rt.anchorMin = aMin; rt.anchorMax = aMax; rt.pivot = pivot;
         rt.anchoredPosition = pos; rt.sizeDelta = size;
-        var img = go.AddComponent<Image>(); img.color = bg;
+        // Parchment theme: map legacy button colour to a parchment accent.
+        var accent  = ParchmentTheme.ClassifyAccent(bg);
+        var faceCol = ParchmentTheme.AccentFill(accent);
+        var txtCol  = ParchmentTheme.AccentText(accent);
+        var img = go.AddComponent<Image>(); img.color = faceCol;
+        var paper = ParchmentTheme.PaperBg;
+        if (paper != null) { img.sprite = paper; img.type = Image.Type.Simple; }
         var btn = go.AddComponent<Button>(); btn.targetGraphic = img;
         var cb = btn.colors;
-        cb.normalColor      = bg;
-        cb.highlightedColor = Color.Lerp(bg, Color.white, 0.22f);
-        cb.pressedColor     = Color.Lerp(bg, Color.black, 0.28f);
-        cb.disabledColor    = new Color(0.55f,0.52f,0.48f,0.7f);
+        cb.normalColor      = faceCol;
+        cb.highlightedColor = Color.Lerp(faceCol, Color.white, 0.18f);
+        cb.pressedColor     = Color.Lerp(faceCol, Color.black, 0.22f);
+        cb.disabledColor    = new Color(ParchmentTheme.Inset.r, ParchmentTheme.Inset.g,
+                                        ParchmentTheme.Inset.b, 0.6f);
         btn.colors = cb;
+        ParchmentTheme.AddKeyline(go, ParchmentTheme.FrameKeyline);
 
         var lgo = new GameObject("Lbl");
         lgo.transform.SetParent(go.transform, false);
@@ -877,8 +891,10 @@ public class HexManageController : MonoBehaviour
         lrt.anchorMin = Vector2.zero; lrt.anchorMax = Vector2.one;
         lrt.offsetMin = new Vector2(2,2); lrt.offsetMax = new Vector2(-2,-2);
         var t = lgo.AddComponent<Text>();
-        t.text = label; t.font = _font; t.fontSize = fs; t.fontStyle = FontStyle.Bold;
-        t.alignment = TextAnchor.MiddleCenter; t.color = Color.white;
+        t.text = label;
+        t.font = (fs >= 20) ? ParchmentTheme.TitleFont : ParchmentTheme.BodyFont;
+        t.fontSize = fs; t.fontStyle = FontStyle.Bold;
+        t.alignment = TextAnchor.MiddleCenter; t.color = txtCol;
         t.raycastTarget = false;
         return go;
     }
@@ -891,8 +907,11 @@ public class HexManageController : MonoBehaviour
         rt.anchorMin = Vector2.zero; rt.anchorMax = Vector2.one;
         rt.offsetMin = new Vector2(8,0); rt.offsetMax = new Vector2(-8,0);
         var t = go.AddComponent<Text>();
-        t.text = text; t.font = _font; t.fontSize = fs; t.fontStyle = style;
-        t.alignment = anchor; t.color = col;
+        t.text = text;
+        t.font = (fs >= 20 || style == FontStyle.Bold) ? ParchmentTheme.TitleFont : ParchmentTheme.BodyFont;
+        t.fontSize = fs; t.fontStyle = style;
+        // Parchment theme: flip legacy light text to readable ink (semantic accents preserved).
+        t.alignment = anchor; t.color = ParchmentTheme.TextInk(col);
         t.horizontalOverflow = HorizontalWrapMode.Wrap; t.verticalOverflow = VerticalWrapMode.Overflow;
         t.raycastTarget = false;
         return t;
@@ -900,8 +919,8 @@ public class HexManageController : MonoBehaviour
 
     static void AddOutline(GameObject go, Color col)
     {
-        var ol = go.AddComponent<Outline>();
-        ol.effectColor = col; ol.effectDistance = new Vector2(2,-2);
+        // Parchment theme: thin ink keyline instead of the legacy bright outline.
+        ParchmentTheme.AddKeyline(go, ParchmentTheme.FrameKeyline);
     }
 
     // ── Geometry / material ──────────────────────────────────────────────────────

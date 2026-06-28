@@ -12,7 +12,7 @@ public class CharacterMover : MonoBehaviour
 {
     [SerializeField] private float _secsPerHex = 0.30f;
 
-    private const int ARMY_COUNT = 2;
+    private const int ARMY_COUNT = 5;
 
     private GameObject[]              _armyRoots       = new GameObject[ARMY_COUNT];
     private GameObject[]              _aboveTextRoots  = new GameObject[ARMY_COUNT];
@@ -24,14 +24,18 @@ public class CharacterMover : MonoBehaviour
     private GameObject[]              _banners         = new GameObject[ARMY_COUNT];  // parked-on-settlement flags
     private bool[]                    _parked          = new bool[ARMY_COUNT];
 
-    // Character sprites per army (must exist under Resources/Sprites/)
-    private static readonly string[] ArmyCharacters = { "Hero", "Skeleton" };
+    // Character sprites per army (must exist under Resources/Sprites/). Only Hero/Skeleton/Monster
+    // folders exist; armies 3-4 reuse names so they still render (no missing-folder crash).
+    private static readonly string[] ArmyCharacters = { "Hero", "Skeleton", "Monster", "Hero", "Skeleton" };
 
-    // Tint colours kept for selection disc only
+    // Tint colours kept for selection disc only (one per army; extended to 5)
     private static readonly Color[] ArmyColors =
     {
         new Color(0.20f, 0.60f, 0.95f),
         new Color(0.95f, 0.55f, 0.15f),
+        new Color(0.45f, 0.85f, 0.40f),
+        new Color(0.80f, 0.40f, 0.85f),
+        new Color(0.90f, 0.80f, 0.25f),
     };
 
     // ── Public API ────────────────────────────────────────────────────────────

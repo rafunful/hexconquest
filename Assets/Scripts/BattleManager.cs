@@ -529,8 +529,10 @@ public class BattleManager : MonoBehaviour
 
     void SpawnUnits()
     {
-        PlaceEnemyFormation(FilterAlive(BattleContext.DefenderUnits));
-        PlacePlayerFormation(FilterAlive(BattleContext.AttackerUnits));
+        // R5 — spawn the EPHEMERAL ≤10 sprite allocation (already living, full-HP); casualties are
+        // folded back into the source regiments per-type after the battle (GameManager.ReconcileSurvivors).
+        PlaceEnemyFormation(BattleContext.DefenderSprites ?? new List<UnitData>());
+        PlacePlayerFormation(BattleContext.AttackerSprites ?? new List<UnitData>());
 
         foreach (var u in _attackers) u.SetEnemies(_defenders);
         foreach (var u in _defenders) u.SetEnemies(_attackers);
@@ -1081,13 +1083,6 @@ public class BattleManager : MonoBehaviour
         return false;
     }
 
-    List<UnitData> FilterAlive(List<UnitData> src)
-    {
-        var out_ = new List<UnitData>();
-        foreach (var u in src) if (u.IsAlive) out_.Add(u);
-        return out_;
-    }
-
     List<UnitData> FilterByType(List<UnitData> src, UnitData.UnitType t)
     {
         var out_ = new List<UnitData>();
@@ -1116,7 +1111,8 @@ public class BattleManager : MonoBehaviour
         rt.anchorMin = anchor; rt.anchorMax = anchor;
         rt.pivot = pivot; rt.anchoredPosition = pos; rt.sizeDelta = size;
         var t = go.AddComponent<Text>();
-        t.text = text; t.font = font; t.fontSize = fontSize;
+        // Parchment fonts; the battle banner keeps its dark scrim over the live 3D fight.
+        t.text = text; t.font = (fontSize >= 20 || style == FontStyle.Bold) ? ParchmentTheme.TitleFont : ParchmentTheme.BodyFont; t.fontSize = fontSize;
         t.fontStyle = style; t.alignment = TextAnchor.UpperCenter; t.color = col;
         go.AddComponent<Shadow>().effectColor = new Color(0,0,0,0.9f);
         return t;

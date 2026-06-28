@@ -75,12 +75,12 @@ public class UIManager : MonoBehaviour
 
     // ── Army HUD (bottom centre) ──────────────────────────────────────────────
     private GameObject _armyHUD;
-    private Button[] _armyBtns = new Button[2];
+    private Button[] _armyBtns = new Button[GameManager.MAX_ARMIES];
 
     // ── R4: army-management menu ────────────────────────────────────────────────
     private GameObject _armyMenu;
     private Text       _armyMenuReadout;
-    private Button[]   _menuArmyBtns = new Button[2];
+    private Button[]   _menuArmyBtns = new Button[GameManager.MAX_ARMIES];
     private int        _menuArmyIdx;            // army being raised into / disbanded from
     private HexTile    _raisePoint;             // selected settlement to raise from
     private readonly List<GameObject> _armyMenuBodyGOs = new List<GameObject>();
@@ -88,13 +88,20 @@ public class UIManager : MonoBehaviour
     private HexTile    _lastSettleClickTile;    // double-click → FocusHex tracking
     private float      _lastSettleClickTime;
 
-    // R6 — slider-based recruit trainer (replaces per-unit Raise/-1 buttons).
-    private readonly Dictionary<UnitData.UnitType, Slider> _recruitSliders   = new Dictionary<UnitData.UnitType, Slider>();
-    private readonly Dictionary<UnitData.UnitType, Text>   _recruitCountTxts = new Dictionary<UnitData.UnitType, Text>();
-    private Image _capBarFill;                  // capacity bar fill (allocated/used men)
+    // R6 — slider+field recruit/disband trainer (single-field design, shared-headroom budget).
+    private readonly Dictionary<UnitData.UnitType, Slider>     _recruitSliders   = new Dictionary<UnitData.UnitType, Slider>();
+    private readonly Dictionary<UnitData.UnitType, InputField> _recruitFields    = new Dictionary<UnitData.UnitType, InputField>();
+    private readonly Dictionary<UnitData.UnitType, Text>       _recruitPctTxts   = new Dictionary<UnitData.UnitType, Text>();
+    private readonly Dictionary<UnitData.UnitType, Text>       _recruitCostTxts  = new Dictionary<UnitData.UnitType, Text>();
+    private readonly Dictionary<UnitData.UnitType, int>        _rowMen           = new Dictionary<UnitData.UnitType, int>();  // canonical chosen men per row
+    private readonly Dictionary<UnitData.UnitType, int>        _rowCeil          = new Dictionary<UnitData.UnitType, int>();  // independent per-row ceiling (afford/mage/regiment)
+    private Image _capBarFill;                  // budget bar fill (fielded + this-batch men)
     private Text  _capBarTxt;
     private float _capBarFullW;                 // full pixel width the fill maps to
-    private bool  _recruitSliderGuard;          // re-entrancy guard while clamping sliders
+    private bool  _recruitSliderGuard;          // re-entrancy guard while clamping sliders/fields
+    private bool  _disbandMode;                 // false = RECRUIT, true = DISBAND (same rows, subtract)
+    private Button _modeRecruitBtn, _modeDisbandBtn;   // top RECRUIT/DISBAND toggle
+    private Button _commitBtn; private Text _commitBtnLbl;   // Train/Disband commit button (label tracks mode)
 
     private static readonly UnitData.UnitType[] AllUnitTypes =
     {
@@ -106,6 +113,9 @@ public class UIManager : MonoBehaviour
     private GameObject _actionBar;
     private Button     _campBtn;
     private Image      _campBtnIcon;
+    // Movement verbs + Disband are gated on the active army having men; Recruit stays reachable
+    // whenever a Barracks exists so the FIRST army can be trained. (see RefreshArmyHUDVisibility)
+    private GameObject  _stripMoveBtn, _stripOccupyBtn, _stripDisbandBtn, _stripRecruitBtn;
     private Sprite     _icnMove, _icnCamp, _icnDismantle, _icnOccupy;
     private GameObject _btnTooltip;  private Text _btnTooltipTxt;
     // Reusable confirm box
@@ -123,11 +133,17 @@ public class UIManager : MonoBehaviour
     {
         new Color(0.20f, 0.50f, 0.90f),   // Army 0 active  (blue)
         new Color(0.90f, 0.50f, 0.10f),   // Army 1 active  (orange)
+        new Color(0.30f, 0.75f, 0.30f),   // Army 2 active  (green)
+        new Color(0.70f, 0.35f, 0.80f),   // Army 3 active  (purple)
+        new Color(0.85f, 0.75f, 0.20f),   // Army 4 active  (gold)
     };
     private static readonly Color[] ArmyDimColors =
     {
         new Color(0.10f, 0.26f, 0.48f),   // Army 0 dimmed
         new Color(0.48f, 0.26f, 0.05f),   // Army 1 dimmed
+        new Color(0.14f, 0.38f, 0.14f),   // Army 2 dimmed
+        new Color(0.36f, 0.17f, 0.42f),   // Army 3 dimmed
+        new Color(0.44f, 0.38f, 0.10f),   // Army 4 dimmed
     };
 
     // ── Hover name label (top-centre) ───────────────────────────────────────────
@@ -156,7 +172,6 @@ public class UIManager : MonoBehaviour
         BuildArmyHUD();
         BuildArmyMenu();
         BuildHoverLabel();
-        BuildActionBar();
         BuildConfirmBox();
         BuildCapitalPrompt();
         BuildFoundCapitalButton();
@@ -273,21 +288,27 @@ public class UIManager : MonoBehaviour
         RefreshArmyHUD(0);
     }
 
-    /// <summary>Shows the persistent Army HUD only when it's relevant: the player has an army with
-    /// men, or at least one Barracks settlement (so recruiting is still reachable). Hidden otherwise.</summary>
+    /// <summary>Shows the left command strip when the active army has men OR a Barracks exists (so the
+    /// FIRST army is trainable — Recruit must stay reachable from zero men). The movement verbs
+    /// (Move/Camp/Occupy) and Disband are gated on the active army actually having men.</summary>
     void RefreshArmyHUDVisibility()
     {
         if (_armyHUD == null) return;
         var gm = GameManager.Instance;
         if (gm == null) return;
 
-        bool hasMen = false;
-        var a0 = gm.GetArmy(0); var a1 = gm.GetArmy(1);
-        if (a0 != null && a0.TotalMen > 0) hasMen = true;
-        if (a1 != null && a1.TotalMen > 0) hasMen = true;
-        bool hasBarracks = gm.RaisePoints().Count > 0;
+        bool hasMen     = gm.ActiveArmy != null && gm.ActiveArmy.TotalMen > 0;
+        bool canRecruit = gm.RaisePoints().Count > 0;
+        bool show       = gm.CapitalFounded && (hasMen || canRecruit);
+        _armyHUD.SetActive(show);
+        if (!show) return;
 
-        _armyHUD.SetActive(gm.CapitalFounded && (hasMen || hasBarracks));
+        // Movement verbs + Disband only make sense with troops in the field; Recruit when a Barracks exists.
+        if (_stripMoveBtn    != null) _stripMoveBtn.SetActive(hasMen);
+        if (_campBtn         != null) _campBtn.gameObject.SetActive(hasMen);
+        if (_stripOccupyBtn  != null) _stripOccupyBtn.SetActive(hasMen);
+        if (_stripDisbandBtn != null) _stripDisbandBtn.SetActive(hasMen);
+        if (_stripRecruitBtn != null) _stripRecruitBtn.SetActive(canRecruit);
     }
 
     // Keeps the floating "Found Capital Here" button pinned over its hex while visible.
@@ -739,20 +760,20 @@ public class UIManager : MonoBehaviour
 
         var name = NewTxt(card, t1.DisplayName, 18, FontStyle.Bold, TextAnchor.UpperLeft,
             V2(0,1), V2(0,1), V2(0,1), V2(12,-8), V2(210,24));
-        name.color = new Color(0.92f,0.90f,0.74f);
+        name.color = ParchmentTheme.TextInk(new Color(0.92f,0.90f,0.74f));
 
         var d = NewTxt(card, desc, 13, FontStyle.Normal, TextAnchor.UpperLeft,
             V2(0,1), V2(0,1), V2(0,1), V2(12,-34), V2(216,34));
-        d.color = new Color(0.78f,0.80f,0.70f);
+        d.color = ParchmentTheme.TextInk(new Color(0.78f,0.80f,0.70f));
 
         // Headline tier-1 figures (only the non-zero ones).
         var stats = NewTxt(card, TierHeadline(t1), 13, FontStyle.Bold, TextAnchor.UpperLeft,
             V2(0,1), V2(0,1), V2(0,1), V2(12,-70), V2(290,20));
-        stats.color = new Color(0.70f,0.86f,0.66f);
+        stats.color = ParchmentTheme.TextInk(new Color(0.70f,0.86f,0.66f));
 
         var cost = NewTxt(card, "Cost: " + TierCostString(t1), 13, FontStyle.Normal, TextAnchor.UpperLeft,
             V2(0,1), V2(0,1), V2(0,1), V2(12,-92), V2(290,20));
-        cost.color = new Color(0.82f,0.80f,0.62f);
+        cost.color = ParchmentTheme.TextInk(new Color(0.82f,0.80f,0.62f));
 
         // When the Build button is disabled by cost, spell out the shortfall.
         if (!can)
@@ -762,7 +783,7 @@ public class UIManager : MonoBehaviour
             {
                 var hint = NewTxt(card, need, 13, FontStyle.Bold, TextAnchor.UpperLeft,
                     V2(0,1), V2(0,1), V2(0,1), V2(12,-114), V2(290,20));
-                hint.color = new Color(0.95f,0.45f,0.40f);
+                hint.color = ParchmentTheme.TextInk(new Color(0.95f,0.45f,0.40f));
             }
         }
 
@@ -816,14 +837,14 @@ public class UIManager : MonoBehaviour
             var hdr = NewTxt(_settleContent, founding ? "Founding..." : "Building...", 18,
                 FontStyle.Bold, TextAnchor.MiddleCenter,
                 V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0, y), V2(270, 26));
-            hdr.color = new Color(0.92f,0.86f,0.55f);
+            hdr.color = ParchmentTheme.TextInk(new Color(0.92f,0.86f,0.55f));
             _settleBodyGOs.Add(hdr.gameObject);
             y -= 36f;
 
             _settleCountdownTxt = NewTxt(_settleContent, Mathf.CeilToInt(tile.SettleTimeRemaining) + "s", 32,
                 FontStyle.Bold, TextAnchor.MiddleCenter,
                 V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0, y), V2(270, 44));
-            _settleCountdownTxt.color = new Color(1f,0.82f,0.18f);
+            _settleCountdownTxt.color = ParchmentTheme.TextInk(new Color(1f,0.82f,0.18f));
             _settleBodyGOs.Add(_settleCountdownTxt.gameObject);
             y -= 56f;
         }
@@ -856,7 +877,7 @@ public class UIManager : MonoBehaviour
             {
                 var mx = NewTxt(_settleContent, "Max Tier", 18, FontStyle.Bold, TextAnchor.MiddleCenter,
                     V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0, y), V2(270, 28));
-                mx.color = new Color(0.85f,0.78f,0.45f);
+                mx.color = ParchmentTheme.TextInk(new Color(0.85f,0.78f,0.45f));
                 _settleBodyGOs.Add(mx.gameObject);
                 y -= 36f;
             }
@@ -865,7 +886,7 @@ public class UIManager : MonoBehaviour
                 var nt = Settlements.Get(tile.Settle, tile.SettleTier + 1);
                 var uh = NewTxt(_settleContent, $"Upgrade → {nt.DisplayName}", 17, FontStyle.Bold,
                     TextAnchor.MiddleLeft, V2(0,1), V2(0,1), V2(0,1), V2(16, y), V2(274, 24));
-                uh.color = new Color(0.90f,0.84f,0.55f);
+                uh.color = ParchmentTheme.TextInk(new Color(0.90f,0.84f,0.55f));
                 _settleBodyGOs.Add(uh.gameObject);
                 y -= 28f;
 
@@ -950,7 +971,7 @@ public class UIManager : MonoBehaviour
         // Section title — just a count (slot cap removed).
         var hdr = NewTxt(_settleContent, $"Buildings  ({UINum.Fmt(tile.BuildingCount)})", 17,
             FontStyle.Bold, TextAnchor.MiddleLeft, V2(0,1), V2(0,1), V2(0,1), V2(16, y), V2(274, 24));
-        hdr.color = new Color(0.90f,0.84f,0.55f);
+        hdr.color = ParchmentTheme.TextInk(new Color(0.90f,0.84f,0.55f));
         _settleBodyGOs.Add(hdr.gameObject);
         y -= 28f;
 
@@ -1091,7 +1112,7 @@ public class UIManager : MonoBehaviour
     {
         var t = NewTxt(_settleContent, text, 15, FontStyle.Normal, TextAnchor.MiddleLeft,
             V2(0,1), V2(0,1), V2(0,1), V2(18, y), V2(274, 22));
-        t.color = col;
+        t.color = ParchmentTheme.TextInk(col);   // flip the legacy light stat color to readable ink on paper
         _settleBodyGOs.Add(t.gameObject);
         return y - 24f;
     }
@@ -1110,7 +1131,7 @@ public class UIManager : MonoBehaviour
             V2(0,1), V2(0,1), V2(0,1), V2(14, y), V2(274, 30),
             new Color(0.16f,0.20f,0.30f));
         var lbl = btn.transform.Find("Lbl")?.GetComponent<Text>();
-        if (lbl != null) { lbl.alignment = TextAnchor.MiddleLeft; lbl.color = new Color(0.90f,0.84f,0.55f); }
+        if (lbl != null) { lbl.alignment = TextAnchor.MiddleLeft; lbl.color = ParchmentTheme.TextInk(new Color(0.90f,0.84f,0.55f)); }
         string k = key; bool was = collapsed;
         btn.onClick.AddListener(() =>
         {
@@ -1148,11 +1169,11 @@ public class UIManager : MonoBehaviour
 
         _wallCountdownTxt = NewTxt(card, "", 26, FontStyle.Bold, TextAnchor.MiddleCenter,
             V2(0.5f,0f), V2(0.5f,0f), V2(0.5f,0f), V2(0,12), V2(150,44));
-        _wallCountdownTxt.color = new Color(1f,0.82f,0.18f);
+        _wallCountdownTxt.color = ParchmentTheme.TextInk(new Color(1f,0.82f,0.18f));
 
         _wallBuiltTxt = NewTxt(card, "Built", 17, FontStyle.Bold, TextAnchor.MiddleCenter,
             V2(0.5f,0f), V2(0.5f,0f), V2(0.5f,0f), V2(0,12), V2(150,44));
-        _wallBuiltTxt.color = new Color(0.38f,0.85f,0.38f);
+        _wallBuiltTxt.color = ParchmentTheme.TextInk(new Color(0.38f,0.85f,0.38f));
 
         // Initial visibility reflects the current wall state.
         var st = gm.CurrentWallState;
@@ -1222,16 +1243,16 @@ public class UIManager : MonoBehaviour
     void UpdateResourceDisplay(int f, int w, int s, int g, int m)
     {
         // Right-aligned value column; plain int formatting (no padding → no "000" artifacts).
-        SetFlashText(_foodTxt,  FmtRes(_foodTxt,  f), f, ref _lastFood,  new Color(1.00f, 0.88f, 0.20f));
-        SetFlashText(_woodTxt,  FmtRes(_woodTxt,  w), w, ref _lastWood,  new Color(0.38f, 0.85f, 0.38f));
-        SetFlashText(_stoneTxt, FmtRes(_stoneTxt, s), s, ref _lastStone, new Color(0.75f, 0.75f, 0.82f));
-        SetFlashText(_goldTxt,  FmtRes(_goldTxt,  g), g, ref _lastGold,  new Color(0.98f, 0.80f, 0.25f));
-        SetFlashText(_manaTxt,  FmtRes(_manaTxt,  m), m, ref _lastMana,  new Color(0.62f, 0.55f, 1.00f));
+        SetFlashText(_foodTxt,  FmtRes(_foodTxt,  f), f, ref _lastFood,  ParchmentTheme.OnPaper(new Color(1.00f, 0.88f, 0.20f)));
+        SetFlashText(_woodTxt,  FmtRes(_woodTxt,  w), w, ref _lastWood,  ParchmentTheme.OnPaper(new Color(0.38f, 0.85f, 0.38f)));
+        SetFlashText(_stoneTxt, FmtRes(_stoneTxt, s), s, ref _lastStone, ParchmentTheme.OnPaper(new Color(0.75f, 0.75f, 0.82f)));
+        SetFlashText(_goldTxt,  FmtRes(_goldTxt,  g), g, ref _lastGold,  ParchmentTheme.OnPaper(new Color(0.98f, 0.80f, 0.25f)));
+        SetFlashText(_manaTxt,  FmtRes(_manaTxt,  m), m, ref _lastMana,  ParchmentTheme.OnPaper(new Color(0.62f, 0.55f, 1.00f)));
 
         var gm = GameManager.Instance;
         if (gm != null)
             SetFlashText(_metalTxt, FmtRes(_metalTxt, gm.Metal), gm.Metal, ref _lastMetal,
-                         new Color(0.60f, 0.70f, 0.84f));
+                         ParchmentTheme.OnPaper(new Color(0.60f, 0.70f, 0.84f)));
     }
 
     void OnPopulationChanged(int people, int popCap, int armyCap)
@@ -1242,22 +1263,23 @@ public class UIManager : MonoBehaviour
     void UpdatePopulationDisplay(int people, int popCap, int armyCap)
     {
         SetFlashText(_peopleTxt, $"{FmtRes(_peopleTxt, people)}/{FmtRes(_peopleTxt, popCap)}", people, ref _lastPeople,
-            new Color(0.95f, 0.78f, 0.55f));
+            ParchmentTheme.OnPaper(new Color(0.95f, 0.78f, 0.55f)));
 
         // R5 — Army row now shows fielded MEN / MobilizableMen (the hard 8%-of-pop cap), summed
-        // across both armies. (ArmyCap is still computed but no longer the army limiter.)
+        // across all armies. (ArmyCap is still computed but no longer the army limiter.)
         int men = 0, mobCap = 0;
         var gm = GameManager.Instance;
         if (gm != null)
         {
-            var a0 = gm.GetArmy(0);
-            var a1 = gm.GetArmy(1);
-            if (a0 != null) men += a0.TotalMen;
-            if (a1 != null) men += a1.TotalMen;
+            for (int i = 0; i < gm.ArmySlots; i++)
+            {
+                var a = gm.GetArmy(i);
+                if (a != null) men += a.TotalMen;
+            }
             mobCap = gm.MobilizableMen;
         }
         SetFlashText(_armyTxt, $"{FmtRes(_armyTxt, men)}/{FmtRes(_armyTxt, mobCap)}", men, ref _lastArmy,
-            new Color(0.80f, 0.62f, 0.55f));
+            ParchmentTheme.OnPaper(new Color(0.80f, 0.62f, 0.55f)));
 
         // Starvation warning (cheap; only shown when keeps are starving).
         if (_starveTxt != null)
@@ -1348,7 +1370,8 @@ public class UIManager : MonoBehaviour
 
     void RefreshArmyHUD(int activeIdx)
     {
-        for (int i = 0; i < 2; i++)
+        int slots = GameManager.Instance != null ? GameManager.Instance.ArmySlots : 1;
+        for (int i = 0; i < slots; i++)
         {
             if (_armyBtns[i] == null) continue;
             Color c = (i == activeIdx) ? ArmyActiveColors[i] : ArmyDimColors[i];
@@ -1367,6 +1390,8 @@ public class UIManager : MonoBehaviour
             var army = GameManager.Instance.GetArmy(activeIdx);
             if (army != null) _campBtnIcon.sprite = army.IsCamped ? _icnDismantle : _icnCamp;
         }
+        // Switching the active army may flip strip visibility (the new army may have no men).
+        RefreshArmyHUDVisibility();
     }
 
     // ════════════════════════════════════════════════════════════════════════════
@@ -1398,19 +1423,21 @@ public class UIManager : MonoBehaviour
         inputBG.transform.SetParent(card.transform, false);
         Rt(inputBG, V2(0.5f,0.5f), V2(0.5f,0.5f), V2(0.5f,0.5f), V2(0,20), V2(360,46));
         var inputImg = inputBG.AddComponent<Image>();
-        inputImg.color = new Color(0.06f,0.09f,0.16f,1f);
+        inputImg.color = ParchmentTheme.Inset;   // recessed paper trough
+        AddPanelOutline(inputBG, ParchmentTheme.FrameKeyline);
 
         _nameInput = inputBG.AddComponent<InputField>();
         _nameInput.targetGraphic = inputImg;
 
         var ph = SubTxt(inputBG, "Name...", 20, TextAnchor.MiddleLeft,
                         V2(0,0), V2(1,1), V2(0,0), V2(8,0), V2(-8,0));
-        ph.color     = new Color(1,1,1,0.35f);
+        ph.color     = new Color(ParchmentTheme.InkDim.r, ParchmentTheme.InkDim.g, ParchmentTheme.InkDim.b, 0.6f);
         ph.fontStyle = FontStyle.Italic;
         _nameInput.placeholder = ph;
 
         var it = SubTxt(inputBG, "", 20, TextAnchor.MiddleLeft,
                         V2(0,0), V2(1,1), V2(0,0), V2(8,0), V2(-8,0));
+        it.color = ParchmentTheme.InkPrimary;   // dark ink on the light trough (was invisible InkPrimary-on-navy)
         _nameInput.textComponent = it;
 
         var selBtn = NewBtn(card, "Select", 22,
@@ -1477,7 +1504,7 @@ public class UIManager : MonoBehaviour
         // Starvation warning (light touch; hidden unless any keep is starving).
         _starveTxt = NewTxt(panel, "", 15, FontStyle.Bold, TextAnchor.MiddleLeft,
             V2(0,1), V2(0,1), V2(0,1), V2(pad, starveY), V2(panelW - 2f*pad, 24));
-        _starveTxt.color = new Color(0.95f, 0.35f, 0.30f);
+        _starveTxt.color = ParchmentTheme.TextInk(new Color(0.95f, 0.35f, 0.30f));
         _starveTxt.gameObject.SetActive(false);
     }
 
@@ -1491,12 +1518,13 @@ public class UIManager : MonoBehaviour
         Rt(igo, V2(0,1), V2(0,1), V2(0,1),
            V2(x, yTop - (cellH - iconSize) * 0.5f), V2(iconSize, iconSize));
         var img = igo.AddComponent<Image>();
-        img.sprite = icon; img.preserveAspect = true; img.color = col;
+        // Parchment: darken the resource hue so the icon reads on paper (keeps identity).
+        img.sprite = icon; img.preserveAspect = true; img.color = ParchmentTheme.OnPaper(col);
 
         float vx = x + iconSize + 6f;
         var val = NewTxt(panel, "0", fs, FontStyle.Bold, TextAnchor.MiddleLeft,
             V2(0,1), V2(0,1), V2(0,1), V2(vx, yTop), V2(cellW - iconSize - 10f, cellH));
-        val.color = col;
+        val.color = ParchmentTheme.OnPaper(col);
         // Let long formatted values (e.g. "999.9k") extend within their column instead of
         // wrapping/clipping in the value box; the cell pitch leaves room before the next column.
         val.horizontalOverflow = HorizontalWrapMode.Overflow;
@@ -1550,7 +1578,7 @@ public class UIManager : MonoBehaviour
 
         _terrInfo = NewTxt(panel, "", 19, FontStyle.Normal, TextAnchor.MiddleCenter,
             V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0,-108), V2(240,28));
-        _terrInfo.color = new Color(0.88f,0.88f,0.72f);
+        _terrInfo.color = ParchmentTheme.TextInk(new Color(0.88f,0.88f,0.72f));
     }
 
     // ── Settlement chooser popup (Town / Keep) ───────────────────────────────────
@@ -1594,7 +1622,7 @@ public class UIManager : MonoBehaviour
 
         _settleSubtitle = NewTxt(panel, "", 16, FontStyle.Normal, TextAnchor.MiddleCenter,
             V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0,-72), V2(260,24));
-        _settleSubtitle.color = new Color(0.82f,0.78f,0.62f);
+        _settleSubtitle.color = ParchmentTheme.TextInk(new Color(0.82f,0.78f,0.62f));
 
         NewImg(panel, V2(0,1), V2(0,1), V2(0,1), V2(12,-94), V2(286,2),
                new Color(0.65f,0.52f,0.20f,0.55f));
@@ -1638,34 +1666,87 @@ public class UIManager : MonoBehaviour
         return cGO;
     }
 
-    // ── Army HUD (bottom-centre) ───────────────────────────────────────────────
+    // ── Left command strip (army selector + Move/Camp/Occupy + Recruit/Disband) ──
+    // One left-anchored HORIZONTAL strip. Replaces the old bottom-centre ArmyHUD + ActionBar.
+    // _armyHUD and _actionBar both point at this strip (legacy refs); visibility is driven solely
+    // by RefreshArmyHUDVisibility (active army must have men).
     void BuildArmyHUD()
     {
-        var panel = NewPanel(_canvas.gameObject, "ArmyHUD",
-            V2(0.5f,0f), V2(0.5f,0f), V2(0.5f,0f),
-            V2(0,14), V2(310,68), new Color(0.05f,0.07f,0.13f,0.88f));
-        AddPanelOutline(panel, new Color(0.30f,0.38f,0.55f));
-        _armyHUD = panel;
+        BuildActionIcons();
 
-        string[] labels = { "Army 1", "Army 2" };
-        float[] xOffsets = { -78f, 78f };
+        var gm0 = GameManager.Instance;
+        int slots = gm0 != null ? gm0.ArmySlots : 1;
 
-        for (int i = 0; i < 2; i++)
+        // Layout metrics — left→right.
+        const float pad = 10f, h = 64f;
+        const float chipW = 46f, chipH = 44f, chipGap = 4f;
+        const float iconW = 84f, iconGap = 6f;
+        const float txtW = 88f, txtGap = 6f, sectGap = 14f;
+
+        float chipsW = slots * chipW + (slots - 1) * chipGap;
+        float iconsW = 3 * iconW + 2 * iconGap;
+        float rdW    = 2 * txtW + txtGap;
+        float W      = pad * 2 + chipsW + sectGap + iconsW + sectGap + rdW;
+
+        var bar = NewPanel(_canvas.gameObject, "CommandStrip",
+            V2(0f,0.42f), V2(0f,0.42f), V2(0f,0.5f),
+            V2(16f, 0f), V2(W, h), new Color(0.06f,0.09f,0.16f,0.92f));
+        AddPanelOutline(bar, new Color(0.30f,0.42f,0.62f));
+        _armyHUD = bar; _actionBar = bar;   // single strip drives both legacy refs
+
+        // Running left-edge cursor → strip-center-relative x (MakeActionButton/NewBtn anchor center).
+        float cx = pad;
+        float CenterX(float w) { float c = (cx + w * 0.5f) - W * 0.5f; cx += w; return c; }
+
+        // 1) Army 1–N selector chips (only unlocked slots; keep Active/Dim colours).
+        for (int i = 0; i < slots; i++)
         {
-            int idx = i; // capture for lambda
-            _armyBtns[i] = NewBtn(panel, labels[i], 18,
+            int idx = i;
+            float x = CenterX(chipW); cx += chipGap;
+            _armyBtns[i] = NewBtn(bar, (i + 1).ToString(), 18,
                 V2(0.5f,0.5f), V2(0.5f,0.5f), V2(0.5f,0.5f),
-                V2(xOffsets[i], 0f), V2(130,48),
-                ArmyDimColors[i]);
+                V2(x, 0f), V2(chipW, chipH), ArmyDimColors[i]);
+            AddHoverTooltip(_armyBtns[i].gameObject, "Select Army " + (i + 1));
             _armyBtns[i].onClick.AddListener(() => GameManager.Instance.SelectArmy(idx));
         }
+        cx += sectGap - chipGap;   // cancel the trailing chipGap, add the section gap
 
-        // R4 — "Recruit" opens the army-management menu (sits above the HUD).
-        var mb = NewBtn(panel, "Recruit", 16,
-            V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0,34), V2(160,30),
-            new Color(0.20f,0.34f,0.50f));
-        AddPanelOutline(mb.gameObject, new Color(0.40f,0.55f,0.80f));
-        mb.onClick.AddListener(ToggleArmyMenu);
+        // 2) Move / Camp / Occupy (reuse MakeActionButton + icons). Stored so they can be hidden
+        //    when the active army has no men (movement verbs are meaningless without troops).
+        float mx = CenterX(iconW); cx += iconGap;
+        _stripMoveBtn = MakeActionButton(bar, mx, _icnMove, "Move",
+            () => { GameManager.Instance.ArmMove(); ShowTooltip("Click a hex to move"); }).gameObject;
+        float cax = CenterX(iconW); cx += iconGap;
+        _campBtn = MakeActionButton(bar, cax, _icnCamp, "Camp", OnCampButton);
+        _campBtnIcon = _campBtn.transform.Find("Icn").GetComponent<Image>();
+        float ox = CenterX(iconW); cx += sectGap;
+        _stripOccupyBtn = MakeActionButton(bar, ox, _icnOccupy, "Occupy", OnOccupyButton).gameObject;
+
+        // 3) Recruit / Disband — open the army-management menu in the matching mode.
+        float rx = CenterX(txtW); cx += txtGap;
+        var rb = NewBtn(bar, "Recruit", 15, V2(0.5f,0.5f), V2(0.5f,0.5f), V2(0.5f,0.5f),
+            V2(rx, 0f), V2(txtW, chipH), new Color(0.20f,0.34f,0.50f));
+        AddPanelOutline(rb.gameObject, new Color(0.40f,0.55f,0.80f));
+        AddHoverTooltip(rb.gameObject, "Recruit men into this army");
+        rb.onClick.AddListener(() => OpenArmyMenu(false));
+        _stripRecruitBtn = rb.gameObject;
+
+        float dx = CenterX(txtW);
+        var db = NewBtn(bar, "Disband", 15, V2(0.5f,0.5f), V2(0.5f,0.5f), V2(0.5f,0.5f),
+            V2(dx, 0f), V2(txtW, chipH), new Color(0.45f,0.22f,0.20f));
+        AddPanelOutline(db.gameObject, new Color(0.80f,0.50f,0.45f));
+        AddHoverTooltip(db.gameObject, "Disband men from this army");
+        db.onClick.AddListener(() => OpenArmyMenu(true));
+        _stripDisbandBtn = db.gameObject;
+
+        // Tooltip ribbon above the strip.
+        var tip = NewPanel(bar, "Tip", V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0,30), V2(220,30),
+            new Color(0.06f,0.09f,0.16f,0.95f));
+        AddPanelOutline(tip, new Color(0.40f,0.55f,0.75f));
+        _btnTooltip = tip;
+        _btnTooltipTxt = NewTxt(tip, "", 16, FontStyle.Bold, TextAnchor.MiddleCenter,
+            V2(0.5f,0.5f), V2(0.5f,0.5f), V2(0.5f,0.5f), V2(0,0), V2(212,24));
+        _btnTooltipTxt.color = ParchmentTheme.TextInk(new Color(0.92f,0.92f,0.78f));
     }
 
     // ════════════════════════════════════════════════════════════════════════════
@@ -1689,12 +1770,22 @@ public class UIManager : MonoBehaviour
 
         _armyMenuReadout = NewTxt(panel, "", 17, FontStyle.Normal, TextAnchor.MiddleCenter,
             V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0,-62), V2(560,26));
-        _armyMenuReadout.color = new Color(0.85f,0.85f,0.66f);
+        _armyMenuReadout.color = ParchmentTheme.TextInk(new Color(0.85f,0.85f,0.66f));
+
+        // RECRUIT / DISBAND mode toggle (top-right). The same rows ADD men in RECRUIT mode and
+        // SUBTRACT them in DISBAND mode; PopulateArmyMenu reads _disbandMode to rebuild accordingly.
+        _modeRecruitBtn = NewBtn(panel, "RECRUIT", 13,
+            V2(1,1), V2(1,1), V2(1,1), V2(-104,-8), V2(94,26), new Color(0.20f,0.34f,0.50f));
+        _modeRecruitBtn.onClick.AddListener(() => { _disbandMode = false; PopulateArmyMenu(); });
+        _modeDisbandBtn = NewBtn(panel, "DISBAND", 13,
+            V2(1,1), V2(1,1), V2(1,1), V2(-6,-8), V2(94,26), new Color(0.45f,0.22f,0.20f));
+        _modeDisbandBtn.onClick.AddListener(() => { _disbandMode = true; PopulateArmyMenu(); });
 
         // Army target toggle
         NewTxt(panel, "Into army:", 16, FontStyle.Normal, TextAnchor.MiddleRight,
             V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(-150,-92), V2(120,26));
-        for (int i = 0; i < 2; i++)
+        int armySlots = GameManager.Instance != null ? GameManager.Instance.ArmySlots : 1;
+        for (int i = 0; i < armySlots; i++)
         {
             int idx = i;
             _menuArmyBtns[i] = NewBtn(panel, "Army " + (i + 1), 15,
@@ -1708,26 +1799,33 @@ public class UIManager : MonoBehaviour
 
         // Column headers
         NewTxt(panel, "Raise from (dbl-click → focus):", 15, FontStyle.Bold, TextAnchor.MiddleLeft,
-            V2(0,1), V2(0,1), V2(0,1), V2(16,-124), V2(250,24)).color = new Color(0.78f,0.86f,0.98f);
-        NewTxt(panel, "Train (men)", 15, FontStyle.Bold, TextAnchor.MiddleLeft,
-            V2(0,1), V2(0,1), V2(0,1), V2(290,-124), V2(300,24)).color = new Color(0.78f,0.86f,0.98f);
+            V2(0,1), V2(0,1), V2(0,1), V2(16,-124), V2(250,24)).color = ParchmentTheme.TextInk(new Color(0.78f,0.86f,0.98f));
+        NewTxt(panel, "Amount (men)", 15, FontStyle.Bold, TextAnchor.MiddleLeft,
+            V2(0,1), V2(0,1), V2(0,1), V2(290,-124), V2(300,24)).color = ParchmentTheme.TextInk(new Color(0.78f,0.86f,0.98f));
 
         // Scrollable body region between the column headers and the bottom action row.
         _armyMenuContent = MakeScroll(panel, 150f, 60f, 8f);
 
         // Bottom action row (added after the scroll so it stays on top).
-        // Train — commits every slider's chosen men via RecruitMen, then resets the sliders.
-        var trainBtn = NewBtn(panel, "Train", 18,
+        // Commit — RECRUIT: trains every row's men via RecruitMen; DISBAND: removes them via DisbandMen.
+        // Then rebuilds (rows reset to 0). Label tracks the active mode (set in PopulateArmyMenu).
+        _commitBtn = NewBtn(panel, "Train", 18,
             V2(0.5f,0f), V2(0.5f,0f), V2(0.5f,0f), V2(-120,16), V2(220,40),
             new Color(0.20f,0.42f,0.22f));
-        AddPanelOutline(trainBtn.gameObject, new Color(0.40f,0.70f,0.42f));
-        trainBtn.onClick.AddListener(CommitTraining);
+        AddPanelOutline(_commitBtn.gameObject, new Color(0.40f,0.70f,0.42f));
+        _commitBtnLbl = _commitBtn.transform.Find("Lbl").GetComponent<Text>();
+        _commitBtn.onClick.AddListener(CommitArmyMenu);
 
         // Small Disband-evenly control kept alongside Train.
         var de = NewBtn(panel, "Disband Evenly (1)", 14,
             V2(0.5f,0f), V2(0.5f,0f), V2(0.5f,0f), V2(140,16), V2(190,34),
             new Color(0.45f,0.22f,0.20f));
         de.onClick.AddListener(() => { GameManager.Instance.DisbandEven(1); });
+
+        // Paper + ink keyline (matches every other verified panel). The ornate hero frame is
+        // available (StylePanel hero:true) but needs a ≥30px content margin added to this panel's
+        // layout + a live look before enabling, so it can't overlap the title/X/toggle row.
+        ParchmentTheme.StylePanel(panel, false);
     }
 
     void ToggleArmyMenu()
@@ -1740,6 +1838,20 @@ public class UIManager : MonoBehaviour
             _raisePoint = pts.Count > 0 ? pts[0] : null;
         PopulateArmyMenu();
         PopIn(_armyMenu);
+    }
+
+    /// <summary>Open the army-management menu in RECRUIT (disband=false) or DISBAND (disband=true) mode,
+    /// targeting the active army. Used by the command strip's Recruit / Disband buttons.</summary>
+    void OpenArmyMenu(bool disband)
+    {
+        if (_armyMenu == null) return;
+        _disbandMode = disband;
+        _menuArmyIdx = GameManager.Instance.ActiveArmyIndex;
+        var pts = GameManager.Instance.RaisePoints();
+        if (_raisePoint == null || !pts.Contains(_raisePoint))
+            _raisePoint = pts.Count > 0 ? pts[0] : null;
+        PopulateArmyMenu();
+        if (!_armyMenu.activeSelf) PopIn(_armyMenu);
     }
 
     void OnArmiesChanged()
@@ -1755,14 +1867,18 @@ public class UIManager : MonoBehaviour
         foreach (var go in _armyMenuBodyGOs) if (go != null) Destroy(go);
         _armyMenuBodyGOs.Clear();
         _recruitSliders.Clear();
-        _recruitCountTxts.Clear();
+        _recruitFields.Clear();
+        _recruitPctTxts.Clear();
+        _recruitCostTxts.Clear();
+        _rowMen.Clear();
+        _rowCeil.Clear();
         _capBarFill = null; _capBarTxt = null;
 
         var gm = GameManager.Instance;
         if (gm == null) return;
 
         // Highlight the active army-target toggle.
-        for (int i = 0; i < 2; i++)
+        for (int i = 0; i < gm.ArmySlots; i++)
         {
             if (_menuArmyBtns[i] == null) continue;
             var c = (i == _menuArmyIdx) ? ArmyActiveColors[i] : ArmyDimColors[i];
@@ -1770,6 +1886,16 @@ public class UIManager : MonoBehaviour
             var cb = _menuArmyBtns[i].colors; cb.normalColor = c;
             cb.highlightedColor = Color.Lerp(c, Color.white, 0.25f);
             _menuArmyBtns[i].colors = cb;
+        }
+
+        // Highlight the active RECRUIT/DISBAND mode toggle + retitle the commit button.
+        TintModeBtn(_modeRecruitBtn, !_disbandMode, new Color(0.20f,0.34f,0.50f));
+        TintModeBtn(_modeDisbandBtn,  _disbandMode, new Color(0.45f,0.22f,0.20f));
+        if (_commitBtnLbl != null) _commitBtnLbl.text = _disbandMode ? "Disband" : "Train";
+        if (_commitBtn != null)
+        {
+            var cimg = _commitBtn.GetComponent<Image>();
+            if (cimg != null) cimg.color = _disbandMode ? new Color(0.45f,0.22f,0.20f) : new Color(0.20f,0.42f,0.22f);
         }
 
         // R5 — readout shows fielded MEN vs the hard 8% MobilizableMen cap, this army's regiments
@@ -1790,7 +1916,7 @@ public class UIManager : MonoBehaviour
             var t = NewTxt(_armyMenuContent, "No Barracks settlement.\nBuild a Barracks first.", 14,
                 FontStyle.Italic, TextAnchor.UpperLeft,
                 V2(0,1), V2(0,1), V2(0,1), V2(16,y), V2(255,60));
-            t.color = new Color(0.85f,0.6f,0.55f);
+            t.color = ParchmentTheme.TextInk(new Color(0.85f,0.6f,0.55f));
             _armyMenuBodyGOs.Add(t.gameObject);
             y -= 64f;
         }
@@ -1813,16 +1939,16 @@ public class UIManager : MonoBehaviour
         HexTile best = null; int bestPop = -1;
         foreach (var s in pts) if (s.SettlePopulation > bestPop) { bestPop = s.SettlePopulation; best = s; }
 
-        int headroom = Mathf.Max(0, gm.MobilizableMen - gm.TotalMenOwned());
-
         const float colX = 290f, colW = 300f;
         float ry = -8f;
 
-        // Capacity bar — allocated/used men vs the hard 8% MobilizableMen cap.
+        // Mobilization budget bar — fielded + this-batch men vs the hard 8% MobilizableMen cap.
         const float capH = 24f;
         var capBg = NewPanel(_armyMenuContent, "CapBar",
             V2(0,1), V2(0,1), V2(0,1), V2(colX, ry), V2(colW, capH),
             new Color(0.10f,0.13f,0.20f,1f));
+        // Darken to an inset trough so the gilt fill reads (override the paper bg).
+        { var ci = capBg.GetComponent<Image>(); if (ci != null) { ci.sprite = null; ci.type = Image.Type.Simple; ci.color = ParchmentTheme.InsetDeep; } }
         AddPanelOutline(capBg, new Color(0.40f,0.55f,0.80f,0.6f));
         _armyMenuBodyGOs.Add(capBg);
 
@@ -1834,65 +1960,96 @@ public class UIManager : MonoBehaviour
         fillRt.anchoredPosition = new Vector2(2f,0f);
         fillRt.sizeDelta = new Vector2(0f, -4f);   // full height minus 2px top/bottom inset
         _capBarFill = fillGO.AddComponent<Image>();
-        _capBarFill.color = new Color(0.30f,0.55f,0.85f,0.95f);
+        _capBarFill.color = ParchmentTheme.Gilt; // parchment mobilization-bar fill
         _capBarFullW = colW - 4f;
 
         _capBarTxt = NewTxt(capBg, "", 13, FontStyle.Bold, TextAnchor.MiddleCenter,
             V2(0.5f,0.5f), V2(0.5f,0.5f), V2(0.5f,0.5f), V2(0,0), V2(colW-8f, 20f));
-        _capBarTxt.color = new Color(0.92f,0.94f,0.82f);
+        _capBarTxt.color = ParchmentTheme.TextInk(new Color(0.92f,0.94f,0.82f));
 
         ry -= capH + 12f;
 
+        bool armyBusy = menuArmy != null && menuArmy.IsBusy;
         var sliderFill = new Color(0.32f,0.56f,0.84f,0.95f);
         foreach (var type in AllUnitTypes)
         {
             var cost = GameManager.CostOf(type);
-            string reason = "needs Barracks";
-            bool canAny = best != null && gm.CanRecruit(best, type, _menuArmyIdx, out reason);
 
-            // Per-type ceiling: headroom ∩ resource affordability (∩ mage pool for mages).
-            int afford  = AffordableMenUI(cost);
-            int typeMax = Mathf.Max(0, Mathf.Min(headroom, afford));
-            if (type == UnitData.UnitType.Mage)
-                typeMax = Mathf.Min(typeMax, Mathf.Max(0, gm.MagePop - gm.MagePopUsed));
-            bool enabled = canAny && typeMax > 0;
+            // Per-row independent ceiling + enabled/reason, branched by mode.
+            int ceil; bool enabled; string reason;
+            if (_disbandMode)
+            {
+                // DISBAND: rows show & SUBTRACT this army's current men of that type. Ceiling = current men.
+                ceil   = CountInArmy(_menuArmyIdx, type);
+                enabled = !armyBusy && ceil > 0;
+                reason = armyBusy ? "army busy" : (ceil <= 0 ? "none in army" : null);
+            }
+            else
+            {
+                // RECRUIT: all R5 gates (barracks/cap/slots/mage/afford). Ceiling = afford (∩ mage pool);
+                // the shared MEN-pool headroom is applied across rows in RecomputeRows (the structural fix).
+                reason = "needs Barracks";
+                bool canAny = best != null && gm.CanRecruit(best, type, _menuArmyIdx, out reason);
+                int afford  = AffordableMenUI(cost);
+                ceil = Mathf.Max(0, afford);
+                if (type == UnitData.UnitType.Mage)
+                    ceil = Mathf.Min(ceil, Mathf.Max(0, gm.MagePop - gm.MagePopUsed));
+                enabled = canAny && ceil > 0;
+            }
+            _rowMen[type]  = 0;
+            _rowCeil[type] = ceil;
 
-            // Header: type name + per-man cost, with a live chosen-men count on the right.
+            // Header: type name + per-man cost.
             var hd = NewTxt(_armyMenuContent, $"{type}    {CostStr(cost)}", 14, FontStyle.Bold,
-                TextAnchor.MiddleLeft, V2(0,1), V2(0,1), V2(0,1), V2(colX, ry), V2(colW-60f, 20f));
-            hd.color = enabled ? new Color(0.92f,0.92f,0.80f) : new Color(0.60f,0.60f,0.62f);
+                TextAnchor.MiddleLeft, V2(0,1), V2(0,1), V2(0,1), V2(colX, ry), V2(colW, 20f));
+            hd.color = enabled ? ParchmentTheme.InkPrimary : ParchmentTheme.InkDim;   // dark ink on paper
             _armyMenuBodyGOs.Add(hd.gameObject);
-
-            var ct = NewTxt(_armyMenuContent, "0", 14, FontStyle.Bold, TextAnchor.MiddleRight,
-                V2(0,1), V2(0,1), V2(0,1), V2(colX + colW - 58f, ry), V2(56f, 20f));
-            ct.color = new Color(0.85f,0.90f,0.70f);
-            _armyMenuBodyGOs.Add(ct.gameObject);
-            _recruitCountTxts[type] = ct;
             ry -= 24f;
 
-            // Slider (large handle for touch). Max≥1 always (uGUI needs max>min); disabled if !enabled.
+            // Slider (left) + editable men field (right) — two-way bound via OnRowEdited.
             var captured = type;
-            var sl = MakeSlider(_armyMenuContent, V2(0,1), V2(0,1), V2(colX, ry), V2(colW, 32f),
-                                0f, Mathf.Max(1f, typeMax), sliderFill,
-                                _ => OnRecruitSliderChanged(captured));
+            var sl = MakeSlider(_armyMenuContent, V2(0,1), V2(0,1), V2(colX, ry), V2(colW-72f, 32f),
+                                0f, 1f, sliderFill,
+                                v => OnRowEdited(captured, Mathf.RoundToInt(v)));
             sl.interactable = enabled;
             _recruitSliders[type] = sl;
             _armyMenuBodyGOs.Add(sl.gameObject);
+
+            var fld = MakeNumberField(_armyMenuContent, V2(0,1), V2(0,1),
+                                      V2(colX + colW - 64f, ry), V2(64f, 32f),
+                                      s => OnRowEdited(captured, ParseMen(s)));
+            fld.interactable = enabled;
+            _recruitFields[type] = fld;
+            _armyMenuBodyGOs.Add(fld.gameObject);
             ry -= 38f;
+
+            // "(N% of pool)" readout (left) + live cost/refund preview (right).
+            var pct = NewTxt(_armyMenuContent, "", 12, FontStyle.Normal, TextAnchor.MiddleLeft,
+                V2(0,1), V2(0,1), V2(0,1), V2(colX, ry), V2(150f, 16f));
+            pct.color = ParchmentTheme.TextInk(new Color(0.72f,0.80f,0.92f));
+            _armyMenuBodyGOs.Add(pct.gameObject);
+            _recruitPctTxts[type] = pct;
+
+            var cst = NewTxt(_armyMenuContent, "", 12, FontStyle.Normal, TextAnchor.MiddleRight,
+                V2(0,1), V2(0,1), V2(0,1), V2(colX + colW - 200f, ry), V2(200f, 16f));
+            cst.color = ParchmentTheme.TextInk(new Color(0.82f,0.86f,0.66f));
+            _armyMenuBodyGOs.Add(cst.gameObject);
+            _recruitCostTxts[type] = cst;
+            ry -= 18f;
 
             if (!enabled && !string.IsNullOrEmpty(reason))
             {
                 var rs = NewTxt(_armyMenuContent, reason, 12, FontStyle.Italic, TextAnchor.MiddleLeft,
-                    V2(0,1), V2(0,1), V2(0,1), V2(colX, ry+4f), V2(colW, 16f));
-                rs.color = new Color(0.85f,0.55f,0.50f);
+                    V2(0,1), V2(0,1), V2(0,1), V2(colX, ry+2f), V2(colW, 16f));
+                rs.color = ParchmentTheme.TextInk(new Color(0.85f,0.55f,0.50f));
                 _armyMenuBodyGOs.Add(rs.gameObject);
                 ry -= 16f;
             }
             ry -= 8f;
         }
 
-        // Initialise the capacity bar to the current fielded/cap state (sliders start at 0).
-        UpdateRecruitCounts(0);
+        // Initialise sliders' maxima, fields, %/cost readouts and the budget bar (rows start at 0).
+        RecomputeRows(null);
 
         // Size scroll content to the taller of the two columns.
         if (_armyMenuContent != null)
@@ -1920,72 +2077,229 @@ public class UIManager : MonoBehaviour
         return m == int.MaxValue ? 0 : m;
     }
 
-    /// <summary>A slider moved: clamp the total allocation across all sliders to the men headroom
-    /// (can never exceed MobilizableMen) and refresh the counts + capacity bar.</summary>
-    void OnRecruitSliderChanged(UnitData.UnitType moved)
+    static int ParseMen(string s) =>
+        int.TryParse(s, out var n) ? Mathf.Max(0, n) : 0;
+
+    /// <summary>A row's slider OR men-field changed: set that row's canonical men and re-clamp every
+    /// row against the shared MEN-pool headroom (RECRUIT) or its regiment size (DISBAND).</summary>
+    void OnRowEdited(UnitData.UnitType type, int requested)
     {
         if (_recruitSliderGuard) return;
-        var gm = GameManager.Instance;
-        if (gm == null) return;
-
-        int headroom = Mathf.Max(0, gm.MobilizableMen - gm.TotalMenOwned());
-        int sum = 0;
-        foreach (var kv in _recruitSliders) sum += Mathf.RoundToInt(kv.Value.value);
-
-        if (sum > headroom && _recruitSliders.TryGetValue(moved, out var s))
-        {
-            int overflow = sum - headroom;
-            _recruitSliderGuard = true;
-            s.value = Mathf.Max(0, Mathf.RoundToInt(s.value) - overflow);
-            _recruitSliderGuard = false;
-            sum = 0;
-            foreach (var kv in _recruitSliders) sum += Mathf.RoundToInt(kv.Value.value);
-        }
-        UpdateRecruitCounts(sum);
+        if (!_rowMen.ContainsKey(type)) return;
+        _rowMen[type] = Mathf.Max(0, requested);
+        RecomputeRows(type);
     }
 
-    /// <summary>Refreshes each slider's chosen-men label and fills the capacity bar to
-    /// (fielded + allocated) / MobilizableMen.</summary>
-    void UpdateRecruitCounts(int sum)
+    /// <summary>THE structural fix. RECRUIT: a single pool budget = MobilizableMen − fielded; the total of
+    /// all rows can never exceed it, so over-allocation across types is impossible without a re-clamp — each
+    /// row's slider.maxValue = thatRowMen + (budget − Σ all rows). DISBAND: each row is independent, capped
+    /// at its regiment's current men. Writes back both slider and field (guarded against re-entrancy) and
+    /// refreshes the %/cost readouts + budget bar.</summary>
+    void RecomputeRows(UnitData.UnitType? changed)
+    {
+        var gm = GameManager.Instance;
+        if (gm == null) return;
+        _recruitSliderGuard = true;
+
+        // 1) Clamp every row to its own independent ceiling (afford/mage-pool, or regiment size in disband).
+        foreach (var type in AllUnitTypes)
+        {
+            if (!_rowMen.ContainsKey(type)) continue;
+            int ceil = _rowCeil.TryGetValue(type, out var cc) ? cc : 0;
+            _rowMen[type] = Mathf.Clamp(_rowMen[type], 0, ceil);
+        }
+
+        int sum = 0;
+        if (!_disbandMode)
+        {
+            // 2) Shared MEN-pool headroom: Σ(rows) ≤ batchCap = MobilizableMen − already-fielded men.
+            int batchCap = Mathf.Max(0, gm.MobilizableMen - gm.TotalMenOwned());
+
+            if (changed.HasValue && _rowMen.ContainsKey(changed.Value))
+            {
+                int sumOthers = 0;
+                foreach (var t in AllUnitTypes)
+                    if (t != changed.Value && _rowMen.ContainsKey(t)) sumOthers += _rowMen[t];
+                _rowMen[changed.Value] = Mathf.Min(_rowMen[changed.Value], Mathf.Max(0, batchCap - sumOthers));
+            }
+            else
+            {
+                int acc = 0;   // initial/full rebuild: greedily clamp the total in type order
+                foreach (var t in AllUnitTypes)
+                    if (_rowMen.ContainsKey(t))
+                    {
+                        _rowMen[t] = Mathf.Min(_rowMen[t], Mathf.Max(0, batchCap - acc));
+                        acc += _rowMen[t];
+                    }
+            }
+
+            foreach (var t in AllUnitTypes) if (_rowMen.ContainsKey(t)) sum += _rowMen[t];
+            int remaining = Mathf.Max(0, batchCap - sum);
+
+            // 3) Per-row max = thisRowMen + shared remaining, ∩ independent ceiling → over-alloc impossible.
+            foreach (var type in AllUnitTypes)
+            {
+                if (!_recruitSliders.ContainsKey(type)) continue;
+                int ceil   = _rowCeil.TryGetValue(type, out var cc) ? cc : 0;
+                int rowMax = Mathf.Min(ceil, _rowMen[type] + remaining);
+                ApplyRow(type, rowMax);
+            }
+        }
+        else
+        {
+            foreach (var type in AllUnitTypes)
+            {
+                if (!_recruitSliders.ContainsKey(type)) continue;
+                int ceil = _rowCeil.TryGetValue(type, out var cc) ? cc : 0;   // = current regiment men
+                ApplyRow(type, ceil);
+            }
+        }
+
+        UpdateBudgetBar(sum);
+        _recruitSliderGuard = false;
+    }
+
+    /// <summary>Writes one row's clamped men back to its slider + field, and refreshes its %/cost readouts.</summary>
+    void ApplyRow(UnitData.UnitType type, int rowMax)
+    {
+        var gm = GameManager.Instance;
+        int men = _rowMen.TryGetValue(type, out var m) ? m : 0;
+        men = Mathf.Clamp(men, 0, Mathf.Max(0, rowMax));
+        _rowMen[type] = men;
+
+        if (_recruitSliders.TryGetValue(type, out var sl))
+        {
+            sl.maxValue = Mathf.Max(1f, rowMax);
+            sl.value    = men;
+        }
+        if (_recruitFields.TryGetValue(type, out var fld))
+            fld.text = men.ToString();
+
+        if (_recruitPctTxts.TryGetValue(type, out var pct))
+        {
+            if (_disbandMode)
+            {
+                int reg = _rowCeil.TryGetValue(type, out var cc) ? cc : 0;
+                int p   = reg > 0 ? Mathf.RoundToInt(men / (float)reg * 100f) : 0;
+                pct.text = $"({p}% of regiment)";
+            }
+            else
+            {
+                int pool = gm != null ? gm.MobilizableMen : 0;
+                int p    = pool > 0 ? Mathf.RoundToInt(men / (float)pool * 100f) : 0;
+                pct.text = $"({p}% of pool)";
+            }
+        }
+
+        if (_recruitCostTxts.TryGetValue(type, out var cst))
+        {
+            if (_disbandMode)
+            {
+                if (men <= 0) cst.text = "";
+                else if (type == UnitData.UnitType.Mage) cst.text = "frees mage pop";
+                else cst.text = $"refund ~{UINum.Fmt(Mathf.FloorToInt(men * 0.5f + 0.5f))} pop";
+            }
+            else
+            {
+                cst.text = men > 0 ? "Cost " + CostStr(ScaleCost(GameManager.CostOf(type), men)) : "";
+            }
+        }
+    }
+
+    static GameManager.RecruitCost ScaleCost(GameManager.RecruitCost c, int men) =>
+        new GameManager.RecruitCost
+        {
+            Food = c.Food * men, Wood = c.Wood * men, Stone = c.Stone * men,
+            Gold = c.Gold * men, Mana = c.Mana * men, Pop = c.Pop * men,
+        };
+
+    /// <summary>Top budget bar: RECRUIT shows fielded + this-batch vs the 8% cap (with men left);
+    /// DISBAND shows how many of this army's men remain after the chosen subtractions.</summary>
+    void UpdateBudgetBar(int batchSum)
     {
         var gm = GameManager.Instance;
         if (gm == null) return;
 
-        foreach (var kv in _recruitSliders)
-            if (_recruitCountTxts.TryGetValue(kv.Key, out var ct))
-                ct.text = UINum.Fmt(Mathf.RoundToInt(kv.Value.value));
-
-        int cap     = gm.MobilizableMen;
-        int fielded = gm.TotalMenOwned();
-        int used    = Mathf.Min(cap, fielded + sum);
-        float frac  = cap > 0 ? (float)used / cap : 0f;
+        float frac; string label;
+        if (_disbandMode)
+        {
+            var army = gm.GetArmy(_menuArmyIdx);
+            int armyMen = army != null ? army.TotalMen : 0;
+            int disb = 0;
+            foreach (var t in AllUnitTypes) if (_rowMen.ContainsKey(t)) disb += _rowMen[t];
+            int remain = Mathf.Max(0, armyMen - disb);
+            frac  = armyMen > 0 ? (float)remain / armyMen : 0f;
+            label = $"Disbanding {UINum.Fmt(disb)}   ·   {UINum.Fmt(remain)} / {UINum.Fmt(armyMen)} remain";
+        }
+        else
+        {
+            int cap = gm.MobilizableMen, fielded = gm.TotalMenOwned();
+            int used = Mathf.Min(cap, fielded + batchSum);
+            frac  = cap > 0 ? (float)used / cap : 0f;
+            label = $"Fielded {UINum.Fmt(fielded)}  +batch {UINum.Fmt(batchSum)}   ·   " +
+                    $"{UINum.Fmt(used)} / {UINum.Fmt(cap)}  ({UINum.Fmt(Mathf.Max(0, cap - used))} left)";
+        }
 
         if (_capBarFill != null)
         {
             var rt = _capBarFill.rectTransform;
             rt.sizeDelta = new Vector2(_capBarFullW * Mathf.Clamp01(frac), rt.sizeDelta.y);
         }
-        if (_capBarTxt != null)
-            _capBarTxt.text = $"Allocated {UINum.Fmt(sum)}   ·   {UINum.Fmt(used)} / {UINum.Fmt(cap)} men";
+        if (_capBarTxt != null) _capBarTxt.text = label;
     }
 
-    /// <summary>Train button: commit every slider's chosen men via RecruitMen, then rebuild
-    /// (which resets the sliders to 0). Values are snapshotted first so the rebuild RecruitMen
-    /// triggers (via OnArmiesChanged) doesn't mutate the dictionary we're iterating.</summary>
-    void CommitTraining()
+    /// <summary>Commit button: RECRUIT trains every row's men via RecruitMen; DISBAND removes them via
+    /// DisbandMen. Orders are snapshotted first, then we rebuild (rows reset to 0).</summary>
+    void CommitArmyMenu()
     {
         var gm = GameManager.Instance;
         if (gm == null) return;
 
         var orders = new List<KeyValuePair<UnitData.UnitType,int>>();
-        foreach (var kv in _recruitSliders)
-        {
-            int men = Mathf.RoundToInt(kv.Value.value);
-            if (men > 0) orders.Add(new KeyValuePair<UnitData.UnitType,int>(kv.Key, men));
-        }
-        foreach (var o in orders) gm.RecruitMen(_menuArmyIdx, o.Key, o.Value);
+        foreach (var t in AllUnitTypes)
+            if (_rowMen.TryGetValue(t, out var men) && men > 0)
+                orders.Add(new KeyValuePair<UnitData.UnitType,int>(t, men));
 
-        PopulateArmyMenu();   // rebuild → sliders reset to 0, bar reflects new fielded men
+        foreach (var o in orders)
+        {
+            if (_disbandMode) gm.DisbandMen(_menuArmyIdx, o.Key, o.Value);
+            else              gm.RecruitMen(_menuArmyIdx, o.Key, o.Value);
+        }
+
+        PopulateArmyMenu();   // rebuild → rows reset to 0, budget bar reflects new state
+    }
+
+    /// <summary>Active/inactive tint for the RECRUIT/DISBAND mode toggle buttons.</summary>
+    void TintModeBtn(Button b, bool active, Color baseCol)
+    {
+        if (b == null) return;
+        Color c = active ? Color.Lerp(baseCol, Color.white, 0.30f) : Color.Lerp(baseCol, Color.black, 0.28f);
+        var img = b.GetComponent<Image>(); if (img != null) img.color = c;
+        var cb = b.colors; cb.normalColor = c; cb.highlightedColor = Color.Lerp(c, Color.white, 0.22f);
+        b.colors = cb;
+    }
+
+    /// <summary>Editable integer men field (legacy uGUI InputField), styled like the name input.</summary>
+    InputField MakeNumberField(GameObject parent, Vector2 anc, Vector2 pivot, Vector2 pos, Vector2 size,
+                               UnityEngine.Events.UnityAction<string> onEndEdit)
+    {
+        var bg = new GameObject("NumField");
+        bg.transform.SetParent(parent.transform, false);
+        Rt(bg, anc, anc, pivot, pos, size);
+        var img = bg.AddComponent<Image>(); img.color = ParchmentTheme.Inset;   // recessed paper trough
+        AddPanelOutline(bg, ParchmentTheme.FrameKeyline);
+
+        var fld = bg.AddComponent<InputField>();
+        fld.targetGraphic = img;
+        var txt = SubTxt(bg, "0", 16, TextAnchor.MiddleCenter,
+                         V2(0,0), V2(1,1), V2(0.5f,0.5f), V2(4,0), V2(-4,0));
+        txt.color = ParchmentTheme.InkPrimary;   // dark ink on the light recessed trough
+        fld.textComponent  = txt;
+        fld.contentType    = InputField.ContentType.IntegerNumber;
+        fld.characterLimit = 7;
+        fld.text           = "0";
+        fld.onEndEdit.AddListener(onEndEdit);
+        return fld;
     }
 
     /// <summary>Builds a uGUI Slider (background trough + fill + large draggable handle).</summary>
@@ -2005,7 +2319,7 @@ public class UIManager : MonoBehaviour
         var bgrt = bg.AddComponent<RectTransform>();
         bgrt.anchorMin = new Vector2(0,0.28f); bgrt.anchorMax = new Vector2(1,0.72f);
         bgrt.offsetMin = Vector2.zero; bgrt.offsetMax = Vector2.zero;
-        bg.AddComponent<Image>().color = new Color(0.10f,0.13f,0.20f,1f);
+        bg.AddComponent<Image>().color = ParchmentTheme.InsetDeep; // parchment trough
 
         // Fill area + fill (slider drives fill's anchorMax.x by value)
         var fa = new GameObject("Fill Area"); fa.transform.SetParent(go.transform, false);
@@ -2016,7 +2330,7 @@ public class UIManager : MonoBehaviour
         var fillrt = fillGO.AddComponent<RectTransform>();
         fillrt.anchorMin = new Vector2(0,0); fillrt.anchorMax = new Vector2(1,1);
         fillrt.offsetMin = Vector2.zero; fillrt.offsetMax = Vector2.zero; fillrt.sizeDelta = Vector2.zero;
-        fillGO.AddComponent<Image>().color = fillCol;
+        fillGO.AddComponent<Image>().color = ParchmentTheme.Gilt; // parchment fill accent
 
         // Handle slide area + handle (large, touch-friendly)
         var ha = new GameObject("Handle Slide Area"); ha.transform.SetParent(go.transform, false);
@@ -2026,7 +2340,7 @@ public class UIManager : MonoBehaviour
         var handle = new GameObject("Handle"); handle.transform.SetParent(ha.transform, false);
         var hrt = handle.AddComponent<RectTransform>();
         hrt.sizeDelta = new Vector2(size.y, 0f);   // square handle, full height
-        var hImg = handle.AddComponent<Image>(); hImg.color = new Color(0.86f,0.89f,0.96f,1f);
+        var hImg = handle.AddComponent<Image>(); hImg.color = ParchmentTheme.Walnut; // parchment handle
 
         slider.fillRect      = fillrt;
         slider.handleRect    = hrt;
@@ -2115,7 +2429,19 @@ public class UIManager : MonoBehaviour
         var go = new GameObject(name);
         go.transform.SetParent(parent.transform, false);
         Rt(go, ancMin, ancMax, pivot, pos, size);
-        go.AddComponent<Image>().color = bgColor;
+        var img = go.AddComponent<Image>();
+        // Parchment theme: route panel backgrounds through the paper look. The
+        // passed-in bgColor is now treated as an ALPHA hint (translucent navy
+        // overlays stay translucent paper); the hue flips to parchment.
+        var bg = ParchmentTheme.PaperBg;
+        if (bg != null)
+        {
+            img.sprite = bg;
+            img.type   = Image.Type.Simple;
+        }
+        img.color = new Color(ParchmentTheme.PaperFill.r, ParchmentTheme.PaperFill.g,
+                              ParchmentTheme.PaperFill.b,
+                              Mathf.Clamp(bgColor.a <= 0f ? 1f : Mathf.Max(bgColor.a, 0.90f), 0f, 1f));
         return go;
     }
 
@@ -2138,10 +2464,17 @@ public class UIManager : MonoBehaviour
         go.transform.SetParent(parent.transform, false);
         Rt(go, ancMin, ancMax, pivot, pos, size);
         var t = go.AddComponent<Text>();
-        t.text = text; t.font = _font; t.fontSize = fs;
-        t.fontStyle = style; t.alignment = align; t.color = Color.white;
+        // Parchment theme: dark ink on light paper. Titles (size >= 20 or Bold)
+        // use Cinzel + InkPrimary; body uses EB Garamond + InkBody.
+        bool isTitle = fs >= 20 || style == FontStyle.Bold;
+        t.text = text;
+        t.font = isTitle ? ParchmentTheme.TitleFont : ParchmentTheme.BodyFont;
+        t.fontSize = fs;
+        t.fontStyle = style; t.alignment = align;
+        t.color = isTitle ? ParchmentTheme.InkPrimary : ParchmentTheme.InkBody;
         var ol = go.AddComponent<Outline>();
-        ol.effectColor    = new Color(0, 0, 0, 0.80f);
+        ol.effectColor    = new Color(ParchmentTheme.FrameKeyline.r, ParchmentTheme.FrameKeyline.g,
+                                      ParchmentTheme.FrameKeyline.b, 0.25f);
         ol.effectDistance = V2(1, -1);
         return t;
     }
@@ -2153,15 +2486,23 @@ public class UIManager : MonoBehaviour
         var go = new GameObject(label + "Btn");
         go.transform.SetParent(parent.transform, false);
         Rt(go, ancMin, ancMax, pivot, pos, size);
-        var img = go.AddComponent<Image>(); img.color = normalColor;
+        // Parchment theme: map the legacy accent hint to a parchment accent.
+        var accent  = ParchmentTheme.ClassifyAccent(normalColor);
+        var faceCol = ParchmentTheme.AccentFill(accent);
+        var txtCol  = ParchmentTheme.AccentText(accent);
+        var img = go.AddComponent<Image>(); img.color = faceCol;
+        var paper = ParchmentTheme.PaperBg;
+        if (paper != null) { img.sprite = paper; img.type = Image.Type.Simple; }
         var btn = go.AddComponent<Button>(); btn.targetGraphic = img;
         var cb  = btn.colors;
-        cb.normalColor      = normalColor;
-        cb.highlightedColor = Color.Lerp(normalColor, Color.white, 0.22f);
-        cb.pressedColor     = Color.Lerp(normalColor, Color.black, 0.28f);
-        cb.disabledColor    = new Color(0.22f, 0.22f, 0.22f, 0.55f);
+        cb.normalColor      = faceCol;
+        cb.highlightedColor = Color.Lerp(faceCol, Color.white, 0.18f); // lighter / raised
+        cb.pressedColor     = Color.Lerp(faceCol, Color.black, 0.22f);
+        cb.disabledColor    = new Color(ParchmentTheme.Inset.r, ParchmentTheme.Inset.g,
+                                        ParchmentTheme.Inset.b, 0.55f);
         cb.colorMultiplier  = 1f;
         btn.colors = cb;
+        ParchmentTheme.AddKeyline(go, ParchmentTheme.FrameKeyline);
 
         var lgo = new GameObject("Lbl");
         lgo.transform.SetParent(go.transform, false);
@@ -2169,8 +2510,10 @@ public class UIManager : MonoBehaviour
         lrt.anchorMin = Vector2.zero; lrt.anchorMax = Vector2.one;
         lrt.offsetMin = new Vector2(4, 2); lrt.offsetMax = new Vector2(-4, -2);
         var lt = lgo.AddComponent<Text>();
-        lt.text = label; lt.font = _font; lt.fontSize = fs;
-        lt.alignment = TextAnchor.MiddleCenter; lt.color = Color.white;
+        lt.text = label;
+        lt.font = (fs >= 20) ? ParchmentTheme.TitleFont : ParchmentTheme.BodyFont;
+        lt.fontSize = fs;
+        lt.alignment = TextAnchor.MiddleCenter; lt.color = txtCol;
         return btn;
     }
 
@@ -2184,16 +2527,19 @@ public class UIManager : MonoBehaviour
         rt.anchorMin = ancMin; rt.anchorMax = ancMax; rt.pivot = pivot;
         rt.offsetMin = offsetMin; rt.offsetMax = offsetMax;
         var t = go.AddComponent<Text>();
-        t.text = text; t.font = _font; t.fontSize = fs;
-        t.alignment = align; t.color = Color.white;
+        t.text = text;
+        t.font = (fs >= 20) ? ParchmentTheme.TitleFont : ParchmentTheme.BodyFont;
+        t.fontSize = fs;
+        t.alignment = align;
+        t.color = (fs >= 20) ? ParchmentTheme.InkPrimary : ParchmentTheme.InkBody;
         return t;
     }
 
     void AddPanelOutline(GameObject go, Color color)
     {
-        var ol = go.AddComponent<Outline>();
-        ol.effectColor    = color;
-        ol.effectDistance = new Vector2(2, -2);
+        // Parchment theme: ignore the legacy (usually bright-blue) hint and draw a
+        // thin ink keyline instead.
+        ParchmentTheme.AddKeyline(go, ParchmentTheme.FrameKeyline);
     }
 
     static void Rt(GameObject go, Vector2 ancMin, Vector2 ancMax, Vector2 pivot,
@@ -2217,7 +2563,7 @@ public class UIManager : MonoBehaviour
         AddPanelOutline(panel, new Color(0.30f,0.42f,0.62f));
         _hoverLabel = NewTxt(panel, "", 22, FontStyle.Bold, TextAnchor.MiddleCenter,
             V2(0.5f,0.5f), V2(0.5f,0.5f), V2(0.5f,0.5f), V2(0,0), V2(368,34));
-        _hoverLabel.color = new Color(0.92f,0.92f,0.78f);
+        _hoverLabel.color = ParchmentTheme.TextInk(new Color(0.92f,0.92f,0.78f));
         panel.SetActive(false);
     }
 
@@ -2235,7 +2581,7 @@ public class UIManager : MonoBehaviour
         var t = NewTxt(panel, "Select a hex to found your capital.", 20, FontStyle.Bold,
             TextAnchor.MiddleCenter,
             V2(0.5f,0.5f), V2(0.5f,0.5f), V2(0.5f,0.5f), V2(0,0), V2(460,40));
-        t.color = new Color(0.95f,0.90f,0.66f);
+        t.color = ParchmentTheme.TextInk(new Color(0.95f,0.90f,0.66f));
 
         panel.SetActive(false);
     }
@@ -2260,34 +2606,8 @@ public class UIManager : MonoBehaviour
     }
 
     // ════════════════════════════════════════════════════════════════════════════
-    // Army action bar (Move / Camp / Occupy)
+    // Army action buttons (Move / Camp / Occupy) — built into the left command strip
     // ════════════════════════════════════════════════════════════════════════════
-
-    void BuildActionBar()
-    {
-        BuildActionIcons();
-
-        var bar = NewPanel(_canvas.gameObject, "ActionBar",
-            V2(0.5f,0f), V2(0.5f,0f), V2(0.5f,0f), V2(0,120), V2(290,76),
-            new Color(0.06f,0.09f,0.16f,0.92f));
-        AddPanelOutline(bar, new Color(0.30f,0.42f,0.62f));
-        _actionBar = bar;
-
-        MakeActionButton(bar, -92f, _icnMove, "Move",
-            () => { GameManager.Instance.ArmMove(); ShowTooltip("Click a hex to move"); });
-        _campBtn = MakeActionButton(bar, 0f, _icnCamp, "Camp", OnCampButton);
-        MakeActionButton(bar, 92f, _icnOccupy, "Occupy", OnOccupyButton);
-        _campBtnIcon = _campBtn.transform.Find("Icn").GetComponent<Image>();
-
-        // tooltip ribbon above the bar
-        var tip = NewPanel(bar, "Tip", V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0,30), V2(220,30),
-            new Color(0.06f,0.09f,0.16f,0.95f));
-        AddPanelOutline(tip, new Color(0.40f,0.55f,0.75f));
-        _btnTooltip = tip;
-        _btnTooltipTxt = NewTxt(tip, "", 16, FontStyle.Bold, TextAnchor.MiddleCenter,
-            V2(0.5f,0.5f), V2(0.5f,0.5f), V2(0.5f,0.5f), V2(0,0), V2(212,24));
-        _btnTooltipTxt.color = new Color(0.92f,0.92f,0.78f);
-    }
 
     Button MakeActionButton(GameObject bar, float x, Sprite icon, string tip,
                             UnityEngine.Events.UnityAction onClick)
@@ -2374,7 +2694,7 @@ public class UIManager : MonoBehaviour
 
         _confirmText = NewTxt(panel, "", 19, FontStyle.Bold, TextAnchor.MiddleCenter,
             V2(0.5f,1f), V2(0.5f,1f), V2(0.5f,1f), V2(0,-46), V2(390,84));
-        _confirmText.color = new Color(0.92f,0.92f,0.80f);
+        _confirmText.color = ParchmentTheme.TextInk(new Color(0.92f,0.92f,0.80f));
 
         var yes = NewBtn(panel, "Yes", 20, V2(0.5f,0f), V2(0.5f,0f), V2(0.5f,0f),
             V2(-96,20), V2(160,50), new Color(0.20f,0.42f,0.20f));

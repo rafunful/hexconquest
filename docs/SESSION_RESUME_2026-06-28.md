@@ -24,7 +24,21 @@ Build with agent teams: researcher → builder(s) → adversarial auditor(s); us
 useful; verify with compilecheck after every change; KEEP COMPILE GREEN per step. Don't commit
 unless asked. For UX/UI work, research a better/more-intuitive/better-looking approach first.
 
-## DONE this session (all on branch, audited, compile 0)
+## DONE — SESSION 2026-06-28b (continuation; UNCOMMITTED; compile 0; agent-team built+audited)
+- **A. Army+battle rework** (TODO #1) — armies 1→≤5 (SetArmySlots research hook), spawn-in-region,
+  ≤10 dynamic battle sprites + per-type write-back + D5 plunder killed-delta fix. 2 auditors PASS;
+  1 fix (FindFreeTileInRegion no longer stacks armies). See TODO #1 below.
+- **B. Recruit + command-strip UI** (TODO #2) — single-field+shared-headroom recruit (kills
+  over-alloc), RECRUIT/DISBAND toggle + DisbandMen API, left HORIZONTAL command strip. Auditor PASS;
+  orchestrator fix = first-recruit-at-0-men reachable. See TODO #2.
+- **C. Parchment theme** (TODO #3) — HYBRID, ParchmentTheme.cs + 5 SpriteCook assets + Cinzel/EBGaramond.
+  Code-audit found 4 HIGH invisible-text bugs + 1 washed-out-stats bug → ALL FIXED & LIVE-VERIFIED in a
+  GUI playthrough. ArmyMenu ornate frame deferred (too thick) → keyline. See TODO #3.
+- Prior R5-core "everything UNCOMMITTED" note was STALE: R5 core IS committed (`3f2ed73`). This
+  session's A/B/C are the only uncommitted work (user hasn't asked to commit). 9 files changed +
+  ParchmentTheme.cs + Resources/{Parchment,Fonts} + docs/PARCHMENT_ASSETS.md.
+
+## DONE — SESSION 2026-06-28a (the earlier long session, NOW COMMITTED `3f2ed73`/`5a50af2`)
 1. **Defence-inversion bug fixed** (DRIFT-2/ARCH-7) — bonuses over DefenderAllHexes → DefenderDefenceMult.
 2. **RealmSim extraction** — economy/tick lifted out of GameManager into render-free RealmSim.cs +
    RealmInterfaces.cs (byte-identical, audited).
@@ -63,15 +77,50 @@ unless asked. For UX/UI work, research a better/more-intuitive/better-looking ap
 - Mobilization 8% hard cap; mages = separate Mana+MagePop gate.
 
 ## TODO (ordered) — the rest of the program
-1. **Army + battle rework** — build per docs/P_CORE_R5_BUILD_PLAN_army_battle.md (steps E1-E9), then
-   battle-equivalence + economy auditors. (HIGH-risk items: plunder killed-delta fix, per-type
-   write-back, only 3 sprite folders exist for 5 armies.)
-2. **Recruit & army-HUD UI:** recruit menu show % of pop; allow manual entry of % OR total men
-   (text field); add DISBAND control. Army action HUD: hide Move/Camp/Occupy when no army; move the
-   action HUD to the LEFT + restyle (parchment).
-3. **Parchment UX pass:** research good-looking medieval/parchment UI (aged-paper bg, ink text, framed
-   borders, readable serif; procedural vs SpriteCook texture); apply across panels/boxes/tabs/buttons
-   in UIManager/HexManageController/TerritoryInspector.
+1. ~~**Army + battle rework**~~ ✅ **DONE + audited + 1 fix (2026-06-28b), compile 0, NOT committed.**
+   Built steps E1-E8 per the build plan (E9 research hook left unwired, by design). 2 adversarial
+   auditors: **battle-equivalence = PASS**; **economy/plunder = PASS on all HIGH items** (D5 killed-delta
+   verified conquest-pays->0 regression GONE; per-type write-back men-conserving; SetArmySlots sole
+   army-count hook with ZERO building paths; NullRef hunt clean). 1 fix applied: FindFreeTileInRegion
+   now returns only a free tile or null (was returning an occupied tile when a region is saturated →
+   would stack 2 army tokens once research unlocks armies). KNOWN-DEFERRED nits below.
+2. ✅ **Recruit & army-HUD UI — DONE + audited PASS (2026-06-28b), compile 0, NOT committed.** Built
+   per the locked decisions below. Auditor verified: over-allocation invariant holds (batchCap =
+   MobilizableMen − TotalMenOwned; RecruitMen re-clamps at commit so no overspend), `DisbandMen` refund
+   parity EXACT vs DisbandFromArmy, first-recruit-at-0-men REACHABLE (orchestrator fix: strip shows when
+   hasMen||canRecruit; movement verbs+Disband gated on hasMen, Recruit gated on RaisePoints>0), terrPopup
+   Move/Occupy buttons intact. 3 LOW notes ALL research-gated (deferred to TODO #4): when SetArmySlots
+   raises ArmySlots>1, the strip/selector chips + "Into army" toggles need a REBUILD path; visibility
+   uses active-army-only hasMen (multi-army empty-active could strand switching); saturated-region
+   muster leaves army men-but-unplaced (Move no-ops). Original locked decisions:
+   - Recruit control = **lighter single-field**: one slider per type + ONE editable men InputField per
+     row + a "(N% of pool)" readout. Fix the over-allocation nit via SHARED HEADROOM: each row's
+     slider.maxValue = thisRowMen + remaining(MobilizableMen budget), recomputed every change.
+   - Disband = **RECRUIT/DISBAND mode toggle** at top of the menu, reusing the same rows (fields
+     subtract in Disband mode). Add a thin `DisbandMen(armyIdx,type,men)` API mirroring RecruitMen
+     (current disband is chunk-based).
+   - Action bar = **left-anchored HORIZONTAL command strip** (user note: horizontal, not vertical):
+     Move/Camp/Occupy + Recruit/Disband + the Army 1–5 selector chips together, hidden unless
+     `ActiveArmy != null && ActiveArmy.TotalMen>0`. Move off bottom-center, keep clear of top-right HUD.
+3. ✅ **Parchment UX pass — DONE + audited + LIVE-VERIFIED in-game (2026-06-28b), compile 0, NOT
+   committed.** HYBRID built: new `Assets/Scripts/ParchmentTheme.cs` (palette Color consts, lazy/cached
+   9-slice sprite loaders w/ graceful null fallback, Cinzel/EBGaramond fonts, TextInk/OnPaper/AccentText
+   mappers, StylePanel). Centralized defaults in NewTxt/NewBtn/NewPanel/AddPanelOutline (+ HexManageCtrl
+   MkPanel/MkLabel/MkButton/AddOutline) — dark-ink-on-paper. Assets: `Assets/Resources/Parchment/*.png`
+   (grain/frame/banner/wax_seal/corner_ornament — SpriteCook, IDs in docs/PARCHMENT_ASSETS.md) +
+   `Assets/Resources/Fonts/{Cinzel,EBGaramond}.ttf`. Theming code-audit found **4 HIGH invisible-text
+   bugs (dark ink on un-converted dark-navy bg)** — ALL FIXED + verified: recruit number field,
+   name-entry field, recruit row header, build progress-bar countdown. **Settlement stat lines were
+   washed-out** (AddStatLine set a raw light color) → FIXED via TextInk, verified readable in-game.
+   **ArmyMenu ornate hero frame NOT enabled** (0.14 border renders ~143px, swallows the 620px panel) —
+   switched to paper+ink keyline (matches every verified panel); added `pixelsPerUnitMultiplier=5` to the
+   frame code so a future ~28px ornate band is possible once a ≥30px content margin is added + verified.
+   LIVE-VERIFIED via GUI playthrough (start screen, name entry "ALDORIA" readable, found-capital YES/NO,
+   capital panel all stats readable in ink w/ Cinzel title + forest Upgrade btn + gold collapsibles,
+   resource HUD, hover/garrison popups, 3D map renders fine). **NOT live-driven: the recruit menu +
+   command strip** (need a Barracks built; fiddly to reach via cliclick) — but they reuse the identical
+   verified keyline styling + the audit-fixed row text, so high-confidence. TerritoryInspector/Battle
+   banners deliberately kept dark scrim (sit over live 3D). Procedural icon glyphs kept as-is.
 4. **R5 research layer:** University + Library buildings; research engine (5s, 1→2 slots, Efficiency,
    empire tax); 3-tab tech-tree UI (parchment-styled); wire Military→SetArmySlots, Economy→production%
    + builder-slot recap, Development→projects (roads/alliances/mage-tower/market exchange).
@@ -88,6 +137,16 @@ unless asked. For UX/UI work, research a better/more-intuitive/better-looking ap
 - First regiment's "Mustering…" countdown is hidden (army invisible during its first muster).
 - Recruit sliders can VISUALLY over-allocate across types; commit re-clamps so no overspend.
 - Metal is produced but not yet spent in any cost (intentional for now).
+- **(army/battle rework, LOW, deferred — both auditors):** battle ≤10 sprites placed against per-arena
+  formation keys; if a side ever fields >keys.Count sprites (only a degenerate ~1-hex region; keys are
+  ~13 ≥ 10 max today so unreachable) the surplus sprites stay full-HP and reconcile counts them as
+  survivors → under-counted plunder + phantom garrison men. Fix later by capping sprites to keys.Count
+  or summing only deployed sprites. Geometrically defended for now.
+- **(army HUD, LOW, future):** UIManager army-button row isn't rebuilt when ArmySlots grows; a
+  research-unlocked army gets no HUD button until a HUD rebuild (null-guarded, no crash). Wire when the
+  research layer lands. xOffsets/labels arrays already extended to 5 (layout for armies 3-5 is placeholder).
+- **(design note):** mid-battle RETREAT is casualty-free (OnBattleRetreat doesn't reconcile → army keeps
+  full pre-battle Men). Confirm this is intended when the recruit/HUD pass touches retreat.
 
 ## Pointers
 - Source of truth design: docs/P_CORE_R5_DESIGN.md (+ §-history). Army/battle plan:

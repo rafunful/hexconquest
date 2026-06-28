@@ -108,9 +108,9 @@ public static class BuildingCatalog
         B(BuildingKind.Shrine,2,"Shrine","+2 mana/t","A consecrated temple of greater power.",
           40,40,40,10,0, 24f,  0,0,2,0,0, 0f, false,0f),
 
-        // Barracks (STUB recruit — +1 army cap now so it isn't dead) — maxL1
-        B(BuildingKind.Barracks,1,"Barracks","+1 army cap","Trains the levy. (recruitment in a later update)",
-          0,40,40,20,0, 16f,  0,0,0,0,1, 0f, true,0f),
+        // Barracks (enables recruiting — grants NO army slots; armies are unlocked by research) — maxL1
+        B(BuildingKind.Barracks,1,"Barracks","trains soldiers","Trains the levy — muster soldiers here.",
+          0,40,40,20,0, 16f,  0,0,0,0,0, 0f, true,0f),
 
         // Apothecary (STUB heal — no effect now) — maxL1
         B(BuildingKind.Apothecary,1,"Apothecary","heals (soon)","Tends the wounded. (healing active in a later update)",
@@ -122,9 +122,9 @@ public static class BuildingCatalog
           0,80,80,40,0, 20f,  3,0,0,4,0, 0f, false,0f),
 
         // RoyalBarracks — the CAPITAL's renamed Barracks (feature 5): functionally IDENTICAL to
-        // the universal Barracks (same cost / +1 army cap / recruit, maxL1) — differs only in name.
-        B(BuildingKind.RoyalBarracks,1,"Royal Barracks","+1 army cap","The royal host's quarters. (recruitment in a later update)",
-          0,40,40,20,0, 16f,  0,0,0,0,1, 0f, true,0f),
+        // the universal Barracks (same cost / recruit, grants NO army slots, maxL1) — differs only in name.
+        B(BuildingKind.RoyalBarracks,1,"Royal Barracks","trains soldiers","The royal host's quarters — muster soldiers here.",
+          0,40,40,20,0, 16f,  0,0,0,0,0, 0f, true,0f),
 
         // GrandArena (Gold) — maxL1
         B(BuildingKind.GrandArena,1,"Grand Arena","+4 gold/t","Games and spectacle fill the treasury.",

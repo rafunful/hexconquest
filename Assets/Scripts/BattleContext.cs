@@ -10,9 +10,16 @@ using UnityEngine;
 public static class BattleContext
 {
     public static int            AttackerArmyIndex;
-    public static List<UnitData> AttackerUnits;   // same refs as army.Units
-    public static List<UnitData> DefenderUnits;   // same refs as group.Garrison
+    public static List<UnitData> AttackerUnits;   // same refs as army.Units — write-back source-of-truth
+    public static List<UnitData> DefenderUnits;   // same refs as group.Garrison — write-back source-of-truth
     public static TerritoryGroup TargetGroup;
+
+    // R5 — EPHEMERAL battlefield sprites (≤10/side, dynamic capacity). NOT 1:1 with the stored
+    // regiments above: men of each type are re-allocated across ≤10 clone sprites (see
+    // GameManager.BuildBattleSprites). These are what BattleManager spawns; casualties are folded
+    // back into AttackerUnits/DefenderUnits per-type post-battle (GameManager.ReconcileSurvivors).
+    public static List<UnitData> AttackerSprites;
+    public static List<UnitData> DefenderSprites;
 
     // Written by BattleManager when combat resolves
     public static bool AttackerWon;
@@ -38,6 +45,8 @@ public static class BattleContext
         AttackerArmyIndex   = 0;
         AttackerUnits       = null;
         DefenderUnits       = null;
+        AttackerSprites     = null;
+        DefenderSprites     = null;
         TargetGroup         = null;
         AttackerWon         = false;
         AttackerBorderHexes = null;

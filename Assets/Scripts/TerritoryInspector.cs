@@ -345,7 +345,8 @@ public class TerritoryInspector : MonoBehaviour
         lrt.anchorMin = Vector2.zero; lrt.anchorMax = Vector2.one;
         lrt.offsetMin = lrt.offsetMax = Vector2.zero;
         var t = lbl.AddComponent<Text>();
-        t.text = label; t.font = font; t.fontSize = fs;
+        // Parchment fonts; this overlay keeps its dark scrim over the live 3D view.
+        t.text = label; t.font = (fs >= 20) ? ParchmentTheme.TitleFont : ParchmentTheme.BodyFont; t.fontSize = fs;
         t.fontStyle = FontStyle.Bold; t.alignment = TextAnchor.MiddleCenter; t.color = txt;
         lbl.AddComponent<Shadow>().effectColor = new Color(0, 0, 0, 0.9f);
         return go;
@@ -361,7 +362,7 @@ public class TerritoryInspector : MonoBehaviour
         rt.anchorMin = anchor; rt.anchorMax = anchor;
         rt.pivot = pivot; rt.anchoredPosition = pos; rt.sizeDelta = size;
         var t = go.AddComponent<Text>();
-        t.text = text; t.font = font; t.fontSize = fs;
+        t.text = text; t.font = (fs >= 20 || style == FontStyle.Bold) ? ParchmentTheme.TitleFont : ParchmentTheme.BodyFont; t.fontSize = fs;
         t.fontStyle = style; t.alignment = TextAnchor.UpperCenter; t.color = col;
         go.AddComponent<Shadow>().effectColor = new Color(0, 0, 0, 0.9f);
     }

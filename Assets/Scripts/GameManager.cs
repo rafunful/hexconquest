@@ -85,6 +85,24 @@ public class GameManager : MonoBehaviour, IRealmQuery
     public int RegimentSlots => Mathf.Clamp(_regimentSlots, 1, MAX_REGIMENTS);
     /// <summary>R5 injection point for the future research layer to unlock slots (clamped 1..5).</summary>
     public void SetRegimentSlots(int n) => _regimentSlots = Mathf.Clamp(n, 1, MAX_REGIMENTS);
+
+    // ── R5: army count (≤5 map tokens). Starts at 1; the Military research tree raises it later via
+    // SetArmySlots (the SINGLE injection point). Buildings NEVER grant army slots — this is a
+    // DIFFERENT axis from _regimentSlots (per-army type-regiment cap). Don't conflate the two. ──
+    public const int MAX_ARMIES = 5;
+    int _armySlots = 1;
+    /// <summary>How many army tokens are currently unlocked (1..5).</summary>
+    public int ArmySlots => Mathf.Clamp(_armySlots, 1, MAX_ARMIES);
+    /// <summary>R5 research's single injection point to unlock more armies (clamped 1..5). Buildings
+    /// NEVER call this. Materialises any newly-unlocked army slots as empty + unplaced armies.</summary>
+    public void SetArmySlots(int n)
+    {
+        int old = ArmySlots;
+        _armySlots = Mathf.Clamp(n, 1, MAX_ARMIES);
+        for (int i = old; i < ArmySlots; i++)
+            if (_armies[i] == null) _armies[i] = new ArmyData(i);
+        OnArmiesChanged?.Invoke();
+    }
     // R5 — recruits muster for 5s before joining a regiment; track pending MEN (not units) so
     // rapid Raise taps can't bust the 8% men cap / mage pool, and reserve a new-regiment slot
     // per army so musters can't open more than RegimentSlots regiments.
@@ -138,7 +156,7 @@ public class GameManager : MonoBehaviour, IRealmQuery
         IReadOnlyList<IUnitView> IArmyView.Units       => Units;
     }
 
-    private ArmyData[] _armies = new ArmyData[2];
+    private ArmyData[] _armies = new ArmyData[MAX_ARMIES];
 
     public int      ActiveArmyIndex { get; private set; } = 0;
     public ArmyData ActiveArmy      => _armies[ActiveArmyIndex];
@@ -340,7 +358,7 @@ public class GameManager : MonoBehaviour, IRealmQuery
 
     public void SelectArmy(int idx)
     {
-        if (idx < 0 || idx >= _armies.Length) return;
+        if (idx < 0 || idx >= ArmySlots || _armies[idx] == null) return;
         ActiveArmyIndex = idx;
         for (int i = 0; i < _armies.Length; i++)
             _mover.SetArmySelected(i, i == idx);
@@ -527,7 +545,7 @@ public class GameManager : MonoBehaviour, IRealmQuery
         OnSettlementChanged?.Invoke(tile, SettleKind.Capital, 1, SlotState.Built, 0);
         OnTerritoryOccupied?.Invoke(tile);
 
-        SpawnStartingArmies(tile);   // the 2 armies appear on adjacent land now
+        SpawnStartingArmies(tile);   // the single starting army is created empty + unplaced now
 
         // "Here's your capital" — glide the camera to the new capital + its armies.
         var cam = Camera.main;
@@ -542,28 +560,17 @@ public class GameManager : MonoBehaviour, IRealmQuery
         OnTileSelected?.Invoke(tile);
     }
 
-    /// <summary>Spawns the two starting armies on passable land adjacent to the founded capital.
-    /// R4 — armies start EMPTY (no units); the player raises units from a Barracks settlement.</summary>
+    /// <summary>R5 — creates ONLY the single starting army (index 0), EMPTY and UNPLACED
+    /// (CurrentTile==null). The army has no map token until the player first musters units, at which
+    /// point it lazily places into the trained settlement's region (see RaiseCoroutine / Part B).
+    /// Further armies (1..4) are unlocked by research via SetArmySlots.</summary>
     void SpawnStartingArmies(HexTile capital)
     {
         _armies[0] = new ArmyData(0);
-        _armies[1] = new ArmyData(1);
-        // R4: no CreateDefaultArmy — Units lists start empty (ArmyData ctor already inits them).
-
-        var spots = new List<HexTile>();
-        foreach (var nb in capital.Neighbors)
-            if (nb.IsPassable && !nb.IsMountain && nb.LakeBody == null) spots.Add(nb);
-
-        HexTile s0 = spots.Count > 0 ? spots[0] : capital;
-        HexTile s1 = spots.Count > 1 ? spots[1] : s0;
-        _armies[0].CurrentTile = s0;
-        _armies[1].CurrentTile = s1;
-        _mover.SpawnAt(0, s0);
-        _mover.SpawnAt(1, s1);
+        // R5: army starts EMPTY (0 men) and UNPLACED — no SpawnAt here. RefreshParked keeps it
+        // invisible until units are trained AND it has been placed on a region tile.
         SelectArmy(0);
-        // Both armies start EMPTY (0 men) → hide their map sprites/banners until units are trained.
         RefreshParked(0);
-        RefreshParked(1);
     }
 
     // ── Settlements: build (tier 1) + upgrade ───────────────────────────────────
@@ -956,7 +963,8 @@ public class GameManager : MonoBehaviour, IRealmQuery
     private const float SEC_PER_HEX = 0.45f;
     private bool _moveArmed;
 
-    public void ArmMove() { _moveArmed = !ActiveArmy.IsBusy; if (!_moveArmed) ClearMovePath(); }
+    // R5 — an unplaced army (CurrentTile==null, no token until first muster) can't be moved.
+    public void ArmMove() { _moveArmed = !ActiveArmy.IsBusy && ActiveArmy.CurrentTile != null; if (!_moveArmed) ClearMovePath(); }
     public void CancelMoveArm() { _moveArmed = false; ClearMovePath(); }
     public bool IsMoveArmed => _moveArmed;
 
@@ -1117,6 +1125,10 @@ public class GameManager : MonoBehaviour, IRealmQuery
         BattleContext.AttackerArmyIndex = army.Index;
         BattleContext.AttackerUnits     = army.Units;
         BattleContext.DefenderUnits     = group.Garrison;
+        // R5 — build the ≤10 ephemeral sprite allocation per side (men re-spread across clone sprites).
+        // AttackerUnits/DefenderUnits stay the write-back source-of-truth; these are what we SPAWN.
+        BattleContext.AttackerSprites   = BuildBattleSprites(army.Units);
+        BattleContext.DefenderSprites   = BuildBattleSprites(group.Garrison);
         BattleContext.TargetGroup       = group;
 
         ComputeBattleBorder(group);
@@ -1162,6 +1174,144 @@ public class GameManager : MonoBehaviour, IRealmQuery
         bm.Begin(
             won      => OnBattleComplete(army, group, won),
             onRetreat: () => OnBattleRetreat(army));
+    }
+
+    // ── R5 — battle sprite allocation (≤10 dynamic-capacity sprites/side) ───────────────────────
+    // Base ~50 men per sprite; if a side needs >10 sprites we cap at 10 and re-spread its men across
+    // 10 slots proportional to per-type men (largest-remainder), so capacity scales up. Every battle
+    // invariant is preserved: Men immutable mid-battle, men→HP pool (MaxHP=Men×PerManHP),
+    // LiveMen=ceil(HP/PerManHP) attrition, garrison hpMult (PerManHP copied), RPS CounterMult.
+    const int BATTLE_C0          = 50;   // men per sprite at base capacity
+    const int BATTLE_MAX_SPRITES = 10;   // hard cap on sprites per side
+
+    /// <summary>R5 — allocate a side's living regiments into ≤10 ephemeral battlefield sprites.</summary>
+    List<UnitData> BuildBattleSprites(List<UnitData> regiments)
+    {
+        var sprites = new List<UnitData>();
+        if (regiments == null) return sprites;
+
+        int nTypes = System.Enum.GetValues(typeof(UnitData.UnitType)).Length;
+        var typeMen   = new int[nTypes];
+        var typeProto = new UnitData[nTypes];
+        foreach (var r in regiments)
+        {
+            if (r == null || !r.IsAlive || r.Men <= 0) continue;
+            int t = (int)r.Type;
+            typeMen[t] += r.Men;
+            if (typeProto[t] == null) typeProto[t] = r;
+        }
+
+        // Active types + desired sprite counts (ceil men/C0). Skip types with 0 men.
+        var active  = new List<int>();
+        var desired = new int[nTypes];
+        int totalMen = 0, totalDesired = 0;
+        for (int t = 0; t < nTypes; t++)
+        {
+            if (typeMen[t] <= 0) continue;
+            active.Add(t);
+            desired[t]    = Mathf.Max(1, Mathf.CeilToInt(typeMen[t] / (float)BATTLE_C0));
+            totalMen     += typeMen[t];
+            totalDesired += desired[t];
+        }
+        if (active.Count == 0) return sprites;
+
+        var slots = new int[nTypes];
+        if (totalDesired <= BATTLE_MAX_SPRITES)
+        {
+            foreach (int t in active) slots[t] = desired[t];
+        }
+        else
+        {
+            // Largest-remainder apportionment of 10 slots over per-type men.
+            var frac = new float[nTypes];
+            int assigned = 0;
+            foreach (int t in active)
+            {
+                float raw = typeMen[t] / (float)totalMen * BATTLE_MAX_SPRITES;
+                int   fl  = Mathf.Clamp(Mathf.FloorToInt(raw), 1, typeMen[t]); // ≥1, never more than men
+                slots[t]  = fl;
+                frac[t]   = raw - Mathf.FloorToInt(raw);
+                assigned += fl;
+            }
+            int diff = BATTLE_MAX_SPRITES - assigned;
+            // Hand out remaining slots to the largest fractions (where slots[t] < typeMen[t]).
+            while (diff > 0)
+            {
+                int bestT = -1; float bestF = -1f;
+                foreach (int t in active)
+                    if (slots[t] < typeMen[t] && frac[t] > bestF) { bestF = frac[t]; bestT = t; }
+                if (bestT < 0) break;   // all types maxed at their men count
+                slots[bestT]++; frac[bestT] = -1f; diff--;
+            }
+            // Over-assigned (floors summed >10 due to the ≥1 clamps): trim from largest slots>1.
+            while (diff < 0)
+            {
+                int bestT = -1, bestS = 1;
+                foreach (int t in active)
+                    if (slots[t] > bestS) { bestS = slots[t]; bestT = t; }
+                if (bestT < 0) break;
+                slots[bestT]--; diff++;
+            }
+        }
+
+        // Materialise each type's men evenly across its slots (largest-remainder on men too).
+        foreach (int t in active)
+        {
+            int n = slots[t];
+            if (n <= 0) continue;
+            int baseMen = typeMen[t] / n;
+            int extra   = typeMen[t] % n;
+            for (int i = 0; i < n; i++)
+            {
+                int menI = baseMen + (i < extra ? 1 : 0);
+                if (menI <= 0) continue;
+                sprites.Add(CloneRegiment(typeProto[t], menI));
+            }
+        }
+        return sprites;
+    }
+
+    /// <summary>R5 — fresh ephemeral sprite of <paramref name="men"/> men of the proto's type. Copies
+    /// PerManHP so garrison hpMult (e.g. 1.3×) is preserved; HP pool = Men × PerManHP at full health.</summary>
+    static UnitData CloneRegiment(UnitData proto, int men)
+    {
+        var u = new UnitData(proto.Type, 1f, men);
+        u.PerManHP  = proto.PerManHP;          // preserve any hpMult baked into the source regiment
+        u.MaxHP     = men * u.PerManHP;
+        u.CurrentHP = u.MaxHP;
+        return u;
+    }
+
+    /// <summary>R5 — fold battlefield casualties back into the stored regiments PER TYPE. Survivors of
+    /// a type = Σ ceil(sprite.CurrentHP / PerManHP) over that type's sprites; written onto that type's
+    /// source regiment (Men/MaxHP/CurrentHP at full health). Dead regiments fall to 0 and are pruned.
+    /// Multiple source regiments of one type are collapsed onto the first (the proto used for sprites).</summary>
+    static void ReconcileSurvivors(List<UnitData> source, List<UnitData> sprites)
+    {
+        if (source == null) return;
+        int nTypes = System.Enum.GetValues(typeof(UnitData.UnitType)).Length;
+        var surv = new int[nTypes];
+        if (sprites != null)
+            foreach (var s in sprites)
+            {
+                if (s == null || s.PerManHP <= 0f) continue;
+                surv[(int)s.Type] += Mathf.Max(0, Mathf.CeilToInt(s.CurrentHP / s.PerManHP));
+            }
+
+        // Assign survivors onto the FIRST living regiment of each type (the proto); zero the rest.
+        var assigned = new bool[nTypes];
+        foreach (var r in source)
+        {
+            if (r == null) continue;
+            int t = (int)r.Type;
+            int men;
+            if (!assigned[t]) { men = surv[t]; assigned[t] = true; }
+            else              { men = 0; }    // collapse extra same-type regiments onto the proto
+            r.Men       = men;
+            r.MaxHP     = men * r.PerManHP;
+            r.CurrentHP = r.MaxHP;
+        }
+        source.RemoveAll(u => u == null || !u.IsAlive);
     }
 
     void ComputeBattleBorder(TerritoryGroup targetGroup)
@@ -1223,17 +1373,20 @@ public class GameManager : MonoBehaviour, IRealmQuery
 
     void OnBattleComplete(ArmyData army, TerritoryGroup group, bool won)
     {
-        // R5 — battle kept Men immutable and tracked attrition via CurrentHP. NOW fold the attacker's
-        // casualties back: Men = surviving men (ceil HP/perMan), MaxHP = Men × perMan.
-        RecomputeRegimentsFromHP(army.Units);
-        army.Units.RemoveAll(u => !u.IsAlive);
+        // R5 — battle kept Men immutable and tracked attrition via the ephemeral SPRITES' CurrentHP.
+        // Fold the attacker's casualties back per-type from its sprite allocation.
+        ReconcileSurvivors(army.Units, BattleContext.AttackerSprites);
         OnArmiesChanged?.Invoke();   // R4 — roster changed (casualties)
 
         if (won)
         {
-            // Plunder reads the garrison's ORIGINAL men (defeated regiments still carry their
-            // pre-battle Men) — so we award BEFORE zeroing them out via a garrison recompute.
-            AwardCombatPayout(army, group);   // R5 — plunder + captured pop, summed by MEN killed
+            // R5 (D5 plunder fix) — the garrison is no longer mutated mid-battle (sprites took the
+            // damage), so plunder must read MEN KILLED as a delta around the defender reconcile.
+            // Snapshot BEFORE, reconcile (which zeroes the wiped garrison), then pay off the delta.
+            int originalDefMen = SumMen(group?.Garrison);
+            if (group != null) ReconcileSurvivors(group.Garrison, BattleContext.DefenderSprites);
+            int killed = Mathf.Max(0, originalDefMen - SumMen(group?.Garrison));
+            AwardCombatPayout(army, killed);   // R5 — plunder + captured pop, summed by MEN killed
             group.SetBeastDefeated();
             OnTileSelected?.Invoke(SelectedTile ?? army.CurrentTile);
             StartCoroutine(ConquestCoroutine(army, group));
@@ -1241,27 +1394,20 @@ public class GameManager : MonoBehaviour, IRealmQuery
         else
         {
             // Attack repelled — persist the garrison's attrition so a re-attack faces the survivors.
-            if (group != null) RecomputeRegimentsFromHP(group.Garrison);
+            if (group != null) ReconcileSurvivors(group.Garrison, BattleContext.DefenderSprites);
             _mover.DespawnArmy(army.Index);
             army.IsBusy = false;
             if (SelectedTile != null) OnTileSelected?.Invoke(SelectedTile);
         }
     }
 
-    /// <summary>R5 — post-battle: rebuild each regiment's headcount from its drained HP pool.
-    /// Men = ceil(CurrentHP / PerManHP); MaxHP = Men × PerManHP (so heals refill the survivors,
-    /// not the original size). Dead regiments fall to Men 0 / HP 0 (pruned by the caller).</summary>
-    static void RecomputeRegimentsFromHP(List<UnitData> units)
+    /// <summary>Σ Men over a regiment list (null-safe). Counts ALL regiments (mid-battle Men is the
+    /// immutable pre-battle headcount; post-reconcile dead ones are pruned to 0/removed).</summary>
+    static int SumMen(List<UnitData> units)
     {
-        if (units == null) return;
-        foreach (var u in units)
-        {
-            if (u == null || u.PerManHP <= 0f) continue;
-            int men = Mathf.Max(0, Mathf.CeilToInt(u.CurrentHP / u.PerManHP));
-            u.Men   = men;
-            u.MaxHP = men * u.PerManHP;
-            if (u.CurrentHP > u.MaxHP) u.CurrentHP = u.MaxHP;
-        }
+        int n = 0;
+        if (units != null) foreach (var u in units) if (u != null) n += u.Men;
+        return n;
     }
 
     IEnumerator ConquestCoroutine(ArmyData army, TerritoryGroup group)
@@ -1285,15 +1431,13 @@ public class GameManager : MonoBehaviour, IRealmQuery
         RefreshParked(idx);
     }
 
-    /// <summary>R4 — on a won battle: plunder per defeated garrison unit + a one-time clear bonus,
-    /// plus captured population added (clamped to housing) to the nearest owned settlement.</summary>
-    void AwardCombatPayout(ArmyData army, TerritoryGroup group)
+    /// <summary>R4 — on a won battle: plunder scaling with MEN KILLED + a one-time clear bonus, plus
+    /// captured population added (clamped to housing) to the nearest owned settlement.
+    /// R5 (D5) — <paramref name="killed"/> is the garrison men-killed delta computed by the caller
+    /// (garrison is no longer mutated mid-battle, so a !IsAlive sum would read 0).</summary>
+    void AwardCombatPayout(ArmyData army, int killed)
     {
-        // R5 — plunder scales with MEN killed (sum Men of defeated regiments), not entry count.
-        var defenders = BattleContext.DefenderUnits;
-        int n = 0;
-        if (defenders != null)
-            foreach (var u in defenders) if (!u.IsAlive) n += u.Men;
+        int n = killed;
         if (n <= 0) return;
 
         Gold += n * 2 + 10;   // ⟨calibrate⟩ retuned down — men-based payout was ~2-4× the old per-unit reward
@@ -1604,7 +1748,7 @@ public class GameManager : MonoBehaviour, IRealmQuery
         if (type == UnitData.UnitType.Mage) _pendingMageMen += add; else _pendingHumanMen += add;
         _sim.Recompute(CapitalFounded, CastleTile);
         OnArmiesChanged?.Invoke();
-        StartCoroutine(RaiseCoroutine(type, armyIndex, add, willBeNew));
+        StartCoroutine(RaiseCoroutine(type, armyIndex, add, willBeNew, settlement));
     }
 
     /// <summary>R5 — recruit-by-COUNT API for the upcoming slider UI: train exactly <paramref name="men"/>
@@ -1656,11 +1800,12 @@ public class GameManager : MonoBehaviour, IRealmQuery
         if (type == UnitData.UnitType.Mage) _pendingMageMen += add; else _pendingHumanMen += add;
         _sim.Recompute(CapitalFounded, CastleTile);
         OnArmiesChanged?.Invoke();
-        StartCoroutine(RaiseCoroutine(type, armyIdx, add, willBeNew));
+        StartCoroutine(RaiseCoroutine(type, armyIdx, add, willBeNew, settlement));
         return true;
     }
 
-    IEnumerator RaiseCoroutine(UnitData.UnitType type, int armyIndex, int addMen, bool wasNewSlot)
+    IEnumerator RaiseCoroutine(UnitData.UnitType type, int armyIndex, int addMen, bool wasNewSlot,
+                               HexTile trainSettlement)
     {
         int idx = armyIndex;
         float t = 5f;
@@ -1688,9 +1833,43 @@ public class GameManager : MonoBehaviour, IRealmQuery
             _pendingNewRegByArmy[idx]--;
         if (type == UnitData.UnitType.Mage) _pendingMageMen = Mathf.Max(0, _pendingMageMen - addMen);
         else                                _pendingHumanMen = Mathf.Max(0, _pendingHumanMen - addMen);
+
+        // R5 (Part B) — LAZY placement: an unplaced / wiped army that now has men appears in the
+        // settlement's REGION on a FREE tile (no stacking on another army's tile). First muster only.
+        if (army != null && army.TotalMen > 0 && (army.CurrentTile == null || !_mover.IsArmyAlive(idx)))
+        {
+            var tile = FindFreeTileInRegion(trainSettlement?.Group, trainSettlement);
+            army.CurrentTile = tile;
+            if (tile != null) _mover.SpawnAt(idx, tile);
+        }
+
         RefreshParked(idx);
         _sim.Recompute(CapitalFounded, CastleTile);
         OnArmiesChanged?.Invoke();
+    }
+
+    /// <summary>R5 (Part B) — pick a FREE land tile to lazily place a freshly-mustered army.
+    /// Prefers the trained settlement's own tile; otherwise the closest free tile in its region.
+    /// "Free" = passable, non-mountain, non-lake, and not already holding another army (no stacking).
+    /// Garrisons live only on UNOWNED territory and the trained region is owned, so no garrison clash.</summary>
+    HexTile FindFreeTileInRegion(TerritoryGroup region, HexTile preferred)
+    {
+        var occ = new HashSet<HexTile>();
+        foreach (var a in _armies) if (a?.CurrentTile != null) occ.Add(a.CurrentTile);
+        bool Free(HexTile h) => h != null && h.IsPassable && !h.IsMountain && h.LakeBody == null && !occ.Contains(h);
+
+        if (Free(preferred)) return preferred;
+        if (region == null)  return null;   // preferred is occupied & no region to search ⇒ leave unplaced
+
+        HexTile best = null; float bd = float.MaxValue;
+        foreach (var m in region.Members)
+        {
+            if (!Free(m)) continue;
+            float d = preferred != null
+                ? Vector3.Distance(m.transform.position, preferred.transform.position) : 0f;
+            if (d < bd) { bd = d; best = m; }
+        }
+        return best;   // null ⇒ region saturated; muster leaves the army unplaced and retries next time
     }
 
     /// <summary>R5 — grow a regiment by <paramref name="men"/>: bumps Men + MaxHP and tops up HP for the new men.</summary>
@@ -1727,6 +1906,29 @@ public class GameManager : MonoBehaviour, IRealmQuery
         RefreshParked(armyIndex);
         _sim.Recompute(CapitalFounded, CastleTile);
         OnArmiesChanged?.Invoke();
+    }
+
+    /// <summary>R5 — disband exactly <paramref name="men"/> men of <paramref name="type"/> from army
+    /// <paramref name="armyIdx"/>'s matching regiment (count-based sibling of RecruitMen, for the slider UI).
+    /// Clamps to the regiment's current Men, prunes the slot if it empties, and refunds via the SAME policy
+    /// as DisbandFromArmy (RefundDisbandedMen → 50% as population, humans only, round-half-up). In-battle /
+    /// moving armies are guarded. Returns false if nothing could be disbanded.</summary>
+    public bool DisbandMen(int armyIdx, UnitData.UnitType type, int men)
+    {
+        if (men <= 0) return false;
+        if (armyIdx < 0 || armyIdx >= _armies.Length) return false;
+        var army = _armies[armyIdx]; if (army == null) return false;
+        if (army.IsBusy) return false;                              // don't mutate an army in battle/moving
+        var reg = FindLivingRegiment(army, type); if (reg == null) return false;
+        int removeMen = Mathf.Min(reg.Men, men);
+        if (removeMen <= 0) return false;
+        ShrinkRegiment(reg, removeMen);
+        army.Units.RemoveAll(u => !u.IsAlive);                      // prune an emptied regiment slot
+        RefundDisbandedMen(type, removeMen, army.CurrentTile);
+        RefreshParked(armyIdx);
+        _sim.Recompute(CapitalFounded, CastleTile);
+        OnArmiesChanged?.Invoke();
+        return true;
     }
 
     /// <summary>R5 — disband <paramref name="chunks"/> chunk(s) of men, each from the army with the most men
